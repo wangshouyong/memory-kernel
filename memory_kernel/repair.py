@@ -18,6 +18,21 @@
 5. **默认零行为变化**：`RepairPolicy.enabled=False` 或 `repair_policy=None` 时，
    本模块只读不写，`emit_answer`/`pipeline` 输出与改动前逐字节一致。
 6. **不重复判定**：claim→`Claim` 的构造统一走 `emit.claim_from_segment()`（单点构造）。
+7. **P5 可校验（internal-task）**：给 `obligation_key` 时，每个收窄候选必须通过
+   `verify_narrowing()`（义务集 `next ⊆ prev` + 双签名有效），否则**不采纳**该候选。
+   不给密钥时（默认）**一次都不执行**签名/推导代码，审计的签名列全 `None`，判定不变。
+   义务集是"被施加的义务"（按适用条件推导），不是"执行路径走到了哪一步"——
+   原因见 `docs/REPAIR-CHAIN-IMPL.md` §9.2。
+8. **图式库（internal-task / SPEC §6 N10）是 opt-in 的排序提示，不是"跳过执法"的许可**：
+   `RepairPolicy.schema_library` 与 `RepairPolicy.schema_key_fn` **同时**给出才执行图式路径；
+   任一为 `None`（默认）→ 整段不执行、审计不出现任何 `schema` 键（逐字节零变化）。
+   * 键由调用方经 `schema_key_fn(claim, ctx)` 给出（core **不推断** `claim_type`，也不构造键）；
+   * **命中**只把图式 `proof_steps` 里逐字出现的算子名排到前面（稳定排序），
+     候选集合/谓词/阈值一律不变，每个候选仍走**整套** `enforce()`；结论永远由执法层给出；
+   * **未命中** = 原有 fallback（原收窄链顺序），`fallback_decision()` 结果入审计；
+   * `schema_key_fn` 返回 `None` → 记 `fallback` 且 `reason=no_schema_key`（不静默，也**不造假键**）；
+   * 图式库 `degraded()` 只写审计告警（`audit.schema.degraded`），**不触发任何降级动作**。
+   契约：`docs/REPAIR-CHAIN-IMPL.md` §10。
 
 状态机（claim 级）
 ──────────────────
@@ -32,31 +47,57 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from types import MappingProxyType
 from typing import Callable, Mapping, Optional, Sequence
 
+from .canon import DOMAIN_OBLIGATION_SET, canonical_json as _encode_json
+from .canon import sign as canon_sign
+from .canon import verify_sign as canon_verify_sign
+from .cite_set import OVER_CITATION_PREDICATES
 from .emit import FALLBACK_TEXT, Segment, claim_from_segment, emit_answer
-from .enforce import Claim, Citation, enforce
-from .skeleton import SkeletonPolicy
-from .zh import zh_negated
+from .enforce import (
+    # 契约 §9.2：义务集里的 `preserve_negation_claim` 必须与 enforce 用**同一个**阈值，
+    # 因此直接复用该常量而不是复制一份（复制即漂移源）。
+    _EXCERPT_CONTAINMENT,
+    POLICY_VERSION as ENFORCE_POLICY_VERSION,
+    Claim,
+    Citation,
+    enforce,
+)
+from .obligations import CONDITIONAL, obligation_scope
+from .scenario import SCENARIO_PREDICATES
+from .skeleton import SkeletonPolicy, content_tokens
+from .zh import has_cjk, zh_negated
 
 __all__ = [
     "DEFAULT_REPAIR_PROMPT_VERSION",
     "INSTRUCTION_IDS_OF_CAUSE",
     "NARROWABLE_CAUSES",
+    "OBLIGATION_SET_SCHEME",
+    "OBLIGATION_VERSIONS",
     "REGENERABLE_CAUSES",
     "REPAIR_POLICY_VERSION",
+    "SCHEMA_REASON_KEY_ERROR",
+    "SCHEMA_REASON_KEY_INVALID",
+    "SCHEMA_REASON_NO_KEY",
+    "NarrowingVerification",
     "RepairPolicy",
     "RepairRequest",
     "RepairResponse",
     "RepairResult",
+    "build_obligation_set",
     "build_request",
+    "canonical_obligation_set",
     "decide_repair",
     "narrow_candidates",
+    "obligation_ids",
     "run_repair",
     "shape_check",
+    "sign_obligation_set",
+    "verify_narrowing",
+    "verify_obligation_set_signature",
 ]
 
 REPAIR_POLICY_VERSION = "repair-v1"
@@ -102,6 +143,16 @@ _CONNECTIVE_HEADS: tuple[str, ...] = (
 #: 单算子最多产出的候选数（确定性截断）
 _MAX_CANDIDATES_PER_OP = 8
 
+#: 图式库接入的封闭原因码（进审计；自由文本一律不进判定字段）
+#: * `no_schema_key`    —— 调用方的 `schema_key_fn` 返回 None（无法构造键；**不造假键**）
+#: * `schema_key_invalid` —— 返回了非 `SchemaKey` 对象（类型错误，按失败关闭走 fallback）
+#: * `schema_key_fn_error` —— 调用方函数抛异常（运行审计，不参与判定）
+#: 未进入收窄时的原因码由调用点给出（`already_accepted` / `cause_not_narrowable` /
+#: `claim_unbuildable` / `coverage_incomplete`），同样是封闭值。
+SCHEMA_REASON_NO_KEY = "no_schema_key"
+SCHEMA_REASON_KEY_INVALID = "schema_key_invalid"
+SCHEMA_REASON_KEY_ERROR = "schema_key_fn_error"
+
 _EN_NEG = re.compile(r"\b(?:not|no|never|none|without|cannot)\b|n't", re.IGNORECASE)
 _PAREN_RE = re.compile(r"[（(][^（）()]{1,200}[）)]")
 
@@ -111,7 +162,7 @@ _PAREN_RE = re.compile(r"[（(][^（）()]{1,200}[）)]")
 # --------------------------------------------------------------------------- #
 def _canonical_json(obj) -> str:
     """规范 JSON（键排序、无空白）——用于 request/response 内容寻址与逐字节重放。"""
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _encode_json(obj)
 
 
 def _sha256(text: str) -> str:
@@ -153,6 +204,327 @@ def _segment_sha(seg) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 义务集签名与子集校验（SPEC §5 P5「义务不替换」；internal-task）
+# 契约：`docs/REPAIR-CHAIN-IMPL.md` §9（序列化 / 域分隔 / 签名 / 失败语义 / 可复现性）。
+#
+# 为什么需要它：收窄"只删不改"此前只有代码结构上的保证（算子只有删除 + 每候选同一 policy
+# 重跑整套 enforce）。签名把"这次通过不是靠换义务集"变成可校验断言：收窄前后的义务集
+# 必须可比，且后者是前者的**子集**。
+# --------------------------------------------------------------------------- #
+OBLIGATION_SET_SCHEME = "obligation-set-v1"
+
+#: 义务定义版本（`predicate_version`）：**谓词语义变更必须递增**，与 policy 版本是两件事。
+#: `skeleton` 不在表里——它的版本直接取 `SkeletonPolicy.version`（自带版本化）。
+OBLIGATION_VERSIONS: dict[str, str] = {
+    "anchor": "anchor-v1",
+    "evidence_resolution": "evidence-resolution-v1",
+    "verbatim": "tier0-v1",
+    "preserve_negation": "tier0-v1",
+    "preserve_temporal": "tier0-v1",
+    "preserve_speaker": "tier0-v1",
+    "no_generalization": "tier0-v1",
+    "preserve_negation_claim": "claim-negation-v4.2",
+    "quantifier_generalization": "meta-v4.7",
+    "source_attribution": "meta-v4.7",
+    "over_citation_anchor": "cite-set-v1",
+    "over_citation_verbatim": "cite-set-v1",
+    "over_citation": "cite-set-v1",
+    "scenario_timeline": "scenario-v1.1",
+    "scenario_cross_session": "scenario-v1.1",
+    "scenario_speaker_scope": "scenario-v1.1",
+    "scenario_superseded": "scenario-v1.1",
+    "scenario_evidence_incomplete": "scenario-v1.1",
+}
+
+#: 义务严重度**不进义务集**（见契约 §9.2）：本仓的 severity 是**分支相关**的
+#: （实测 `scenario_superseded` 在"claim 无内容词"时 hard、其余 soft；
+#:  `skeleton` 由 `policy.failure_mode` 决定），一张静态表会变成第二真相源。
+#: hard↔soft 的**定义变更**属谓词语义变更 → 必须递增下面的 `predicate_version`；
+#: `skeleton` 的强弱由 `failure_mode` 参数承载，已在 params 里被签名覆盖。
+
+#: `SkeletonPolicy` 参与签名的字段名（`version` 由 predicate_version 承载、`tau` 是 `tau_soft` 别名）
+_SKELETON_PARAM_FIELDS: tuple[str, ...] = tuple(
+    name for name in (f.name for f in fields(SkeletonPolicy)) if name not in ("version", "tau")
+)
+
+
+def _asserted_scope_of(context) -> str:
+    return str(getattr(context, "asserted_scope", "unspecified") or "unspecified")
+
+
+def _skeleton_params(policy: SkeletonPolicy) -> dict:
+    """骨架参数 = 策略**全部**开关（少列一个就是静默漏洞：改它不会被校验抓住）。"""
+    return {name: getattr(policy, name) for name in _SKELETON_PARAM_FIELDS}
+
+
+def _no_generalization_applies(claim, *, rec, scope_mode: str, extra) -> bool:
+    """`no_generalization` 的适用条件（与 `apply_obligations` 同判据）。
+
+    证据记录取不到时返回 False：此时 anchor 必判死、修复链也不针对该 cause，
+    宁可漏列这一项，也不编一个"适用"出来（契约 §9.8 第 3 条）。
+    """
+    if "no_generalization" in tuple(extra or ()):
+        return True
+    if rec is None:
+        return False
+    cit = getattr(claim, "citation", None)
+    if cit is None:
+        return False
+    try:
+        scope = obligation_scope(
+            rec, int(getattr(cit, "offset", 0) or 0),
+            len(getattr(cit, "quote", "") or ""), str(scope_mode),
+        )
+    except Exception:
+        return False
+    return bool(CONDITIONAL.search(scope or ""))
+
+
+def _claim_negation_applies(claim, policy: SkeletonPolicy) -> bool:
+    """`preserve_negation_claim`（v4.2）：zh + claim 含 CJK + 摘录包含度 ≥ 0.6。
+
+    包含度算法与 `enforce()` 逐字一致（`content_tokens(..., zh=True)`，默认 `stop_mode`）。
+    """
+    text = claim.text or ""
+    if not (policy.zh and text and has_cjk(text)):
+        return False
+    cit = getattr(claim, "citation", None)
+    quote = getattr(cit, "quote", "") or ""
+    claim_tokens = content_tokens(text, zh=True)
+    if not claim_tokens:
+        return False
+    cite_tokens = content_tokens(quote, zh=True)
+    return (len(claim_tokens & cite_tokens) / len(claim_tokens)) >= _EXCERPT_CONTAINMENT
+
+
+def build_obligation_set(
+    claim: Claim,
+    *,
+    policy: Optional[SkeletonPolicy] = None,
+    scope_mode: str = "clause",
+    context=None,
+    extra: Optional[Sequence[str]] = None,
+    coverage_full: bool = True,
+    rec=None,
+    resolver: bool = False,
+) -> dict:
+    """推导这条断言在**本次执法配置**下被施加的义务集（契约 §9.2）。
+
+    与终态**无关**：按适用条件推导，因此"收窄前判死"和"收窄后通过"看到的是同一种集合口径
+    （否则通过必然多出一整段后置检查，子集关系会被结构性破坏）。
+
+    纯函数：只读 claim / policy / context / 证据记录；不读时钟、不联网、不调模型。
+    同输入 → 同规范序列化 → 同签名（逐位可复现）。
+    """
+    pol = policy or SkeletonPolicy()
+    items: list[dict] = []
+
+    def add(pid: str, *, version: Optional[str] = None,
+            params: Optional[Mapping] = None) -> None:
+        items.append({
+            "id": pid,
+            "version": str(version if version is not None else OBLIGATION_VERSIONS[pid]),
+            "params": dict(params or {}),
+        })
+
+    if resolver:
+        add("evidence_resolution")
+    add("anchor")
+    add("verbatim")
+    tier0_params = {"scope_mode": str(scope_mode), "zh": bool(pol.zh)}
+    add("preserve_negation", params=tier0_params)
+    add("preserve_temporal", params=tier0_params)
+    if getattr(claim, "asserted_speaker", None) is not None:
+        add("preserve_speaker")
+    if _no_generalization_applies(claim, rec=rec, scope_mode=scope_mode, extra=extra):
+        add("no_generalization", params=tier0_params)
+    if _claim_negation_applies(claim, pol):
+        add("preserve_negation_claim", params={"containment_threshold": _EXCERPT_CONTAINMENT})
+    if pol.quantifier and (claim.text or ""):
+        add("quantifier_generalization")
+    if pol.source_type:
+        add("source_attribution", params={"asserted_scope": _asserted_scope_of(context)})
+    if coverage_full and (claim.text or "") and pol.enabled:
+        # `failure_mode` 在 params 里：hard/soft 的**策略级**强弱变化会被 params_changed 抓住
+        add("skeleton", version=str(pol.version), params=_skeleton_params(pol))
+    if coverage_full and pol.cite_set and tuple(getattr(claim, "supporting", ()) or ()):
+        # 每条 supporting 最终命中 anchor→verbatim→相关性之中的**一个**；
+        # 义务集按"这条断言被施加的三个检查"记，故三条都在（删掉 supporting 则整段消失）。
+        cite_params = {"zh": bool(pol.zh), "stop_mode": str(pol.stop_mode)}
+        for pid in OVER_CITATION_PREDICATES:
+            add(pid, params=cite_params)
+    if coverage_full and pol.scenario and context is not None:
+        scen_params = {
+            "asserted_scope": _asserted_scope_of(context),
+            "claim_mode": str(getattr(context, "claim_mode", "unspecified") or "unspecified"),
+        }
+        for pid in SCENARIO_PREDICATES:
+            add(pid, params=scen_params)
+    items.sort(key=lambda item: str(item["id"]))
+    return {
+        "scheme": OBLIGATION_SET_SCHEME,
+        "enforcement_version": ENFORCE_POLICY_VERSION,
+        "obligations": items,
+    }
+
+
+def canonical_obligation_set(obligation_set: Mapping) -> str:
+    """义务集规范序列化（契约 §9.3）：键排序、无空白、`ensure_ascii=False`。"""
+    return _canonical_json(obligation_set)
+
+
+def _require_key(key) -> bytes:
+    """签名密钥：必须是非空 bytes。**不提供"无密钥签名"的静默模式**（那等于降级）。"""
+    if key is None:
+        raise ValueError("obligation-set signing requires a key (refusing unsigned mode)")
+    if isinstance(key, (bytearray, memoryview)):
+        key = bytes(key)
+    if not isinstance(key, bytes) or not key:
+        raise TypeError(f"key must be non-empty bytes, got {type(key)!r}")
+    return key
+
+
+def sign_obligation_set(obligation_set: Mapping, key) -> str:
+    """义务集签名：`HMAC-SHA256(key, frame(DOMAIN_OBLIGATION_SET, canonical_json))`（契约 §9.4）。"""
+    return canon_sign(_require_key(key), DOMAIN_OBLIGATION_SET,
+                      canonical_obligation_set(obligation_set))
+
+
+def verify_obligation_set_signature(obligation_set: Mapping, signature, key) -> bool:
+    """常量时间比对的签名校验（`hmac.compare_digest`，见 `canon.verify_sign`）。"""
+    return canon_verify_sign(_require_key(key), str(signature or ""),
+                             DOMAIN_OBLIGATION_SET, canonical_obligation_set(obligation_set))
+
+
+def _obligations_of(obligation_set) -> list:
+    if not isinstance(obligation_set, Mapping):
+        return []
+    items = obligation_set.get("obligations")
+    return list(items) if isinstance(items, (list, tuple)) else []
+
+
+def obligation_ids(obligation_set: Mapping) -> tuple[str, ...]:
+    """义务 id 序列（已排序；便于审计/测试直接比对）。"""
+    return tuple(str(item.get("id")) for item in _obligations_of(obligation_set))
+
+
+def _obligation_set_problem(obligation_set) -> Optional[str]:
+    """封闭的"形状问题"码；`None` = 形状合法（契约 §9.5 的第 3 条）。"""
+    if not isinstance(obligation_set, Mapping):
+        return "not_mapping"
+    if obligation_set.get("scheme") != OBLIGATION_SET_SCHEME:
+        return "scheme"
+    items = obligation_set.get("obligations")
+    if not isinstance(items, (list, tuple)):
+        return "obligations_not_list"
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            return "entry_not_mapping"
+        for key_name in ("id", "version", "params"):
+            if key_name not in item:
+                return f"missing_{key_name}"
+        if not isinstance(item.get("params"), Mapping):
+            return "params_not_mapping"
+        pid = str(item.get("id"))
+        if pid in seen:
+            return "duplicate_id"
+        seen.add(pid)
+    return None
+
+
+@dataclass(frozen=True)
+class NarrowingVerification:
+    """收窄子集校验结果（契约 §9.5）。`ok=False` 时 `reason` 是封闭原因码，`detail` 给人读。"""
+
+    ok: bool
+    reason: str = "ok"
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    detail: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "reason": self.reason,
+            "added": list(self.added),
+            "removed": list(self.removed),
+            "changed": list(self.changed),
+            "detail": self.detail,
+        }
+
+
+def verify_narrowing(
+    prev_signature: str,
+    prev_set: Mapping,
+    next_signature: str,
+    next_set: Mapping,
+    *,
+    key,
+) -> NarrowingVerification:
+    """断言 `next_set ⊆ prev_set` 且两个签名都有效（契约 §9.5，SPEC §5 P5）。
+
+    拒绝的三种"替换"（按固定顺序报第一个）：
+      * `obligation_added`   —— 加了义务；
+      * `version_changed`    —— 同 id 换了 predicate_version（等价于换义务）；
+      * `params_changed`     —— 同 id 同 version 但阈值/开关变了。
+    `removed`（next 少了的义务）**合法**：那正是"收窄只删"的证据。
+    severity 不进义务集（见 `OBLIGATION_VERSIONS` 上方的说明）：本仓 severity 是分支相关的。
+    """
+    signing_key = _require_key(key)
+    if not verify_obligation_set_signature(prev_set, prev_signature, signing_key):
+        return NarrowingVerification(False, "signature_mismatch_prev",
+                                     detail="prev_set 与 prev_signature 不匹配（集合被改/密钥不对/签名被篡改）")
+    if not verify_obligation_set_signature(next_set, next_signature, signing_key):
+        return NarrowingVerification(False, "signature_mismatch_next",
+                                     detail="next_set 与 next_signature 不匹配（集合被改/密钥不对/签名被篡改）")
+    prev_problem = _obligation_set_problem(prev_set)
+    next_problem = _obligation_set_problem(next_set)
+    if prev_problem is not None or next_problem is not None:
+        return NarrowingVerification(
+            False, "malformed_obligation_set",
+            detail=f"prev={prev_problem or 'ok'}, next={next_problem or 'ok'}",
+        )
+
+    prev_map = {str(item["id"]): item for item in _obligations_of(prev_set)}
+    next_map = {str(item["id"]): item for item in _obligations_of(next_set)}
+    added = tuple(sorted(set(next_map) - set(prev_map)))
+    removed = tuple(sorted(set(prev_map) - set(next_map)))
+    version_changed: list[str] = []
+    params_changed: list[str] = []
+    for pid in sorted(set(prev_map) & set(next_map)):
+        before, after = prev_map[pid], next_map[pid]
+        if str(before["version"]) != str(after["version"]):
+            version_changed.append(pid)
+        elif dict(before["params"]) != dict(after["params"]):
+            params_changed.append(pid)
+    changed = tuple(version_changed) + tuple(params_changed)
+
+    if added:
+        return NarrowingVerification(False, "obligation_added", added, removed, changed,
+                                     detail=f"next 新增义务 {list(added)}")
+    if version_changed:
+        return NarrowingVerification(False, "version_changed", added, removed, changed,
+                                     detail=f"predicate_version 变了 {version_changed}")
+    if params_changed:
+        return NarrowingVerification(False, "params_changed", added, removed, changed,
+                                     detail=f"params（阈值/开关）变了 {params_changed}")
+    return NarrowingVerification(True, "ok", (), removed, ())
+
+
+def _safe_rec(ledger, claim: Claim):
+    """取被引主记录用于适用性推导；取不到返回 None（调用方按"少列一项"处理，不编结论）。"""
+    cit = getattr(claim, "citation", None)
+    if cit is None:
+        return None
+    try:
+        return ledger.get(cit.anchor_id)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
 # 策略（版本化；默认关闭 = 调用方 opt-in）
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
@@ -168,6 +540,11 @@ class RepairPolicy:
     max_total_ms: Optional[float] = None  # 生产熔断；回放/确定性测试置 None（默认）
     narrow_ops: tuple[str, ...] = _NARROW_OP_ORDER[:3]  # N4 默认关
     terminal_degrade_causes: frozenset[str] = frozenset({"skeleton", "citation_set"})
+    # 图式库接入（internal-task · SPEC §6 N10）：**两者都非 None 才执行**，默认整段不执行。
+    # `schema_key_fn(claim, ctx) -> SchemaKey | None` 由调用方提供：core 不推断 `claim_type`，
+    # 也不构造键（臆造 key 会把"图式单点故障"变成静默的错误复用）。
+    schema_library: Optional["SchemaLibrary"] = None   # noqa: F821 - 延迟导入，见 _schema_module()
+    schema_key_fn: Optional[Callable[[Claim, Mapping], Optional["SchemaKey"]]] = None  # noqa: F821
 
     def __post_init__(self) -> None:
         if not isinstance(self.narrow_ops, tuple):
@@ -185,6 +562,26 @@ class RepairPolicy:
                 raise ValueError(f"{name} must be a non-negative int, got {value!r}")
         if self.max_total_ms is not None and float(self.max_total_ms) <= 0:
             raise ValueError("max_total_ms must be > 0 or None")
+        # 图式库：给了库却不给取键函数 = 半配置。**构造期就拒绝**（不静默当没配，也不替调用方猜键）。
+        if self.schema_library is not None and self.schema_key_fn is None:
+            raise ValueError(
+                "schema_library requires schema_key_fn: core never infers claim_type, so the "
+                "caller must provide callable(claim, ctx) -> SchemaKey | None; "
+                "leave both None to disable the schema path"
+            )
+        if self.schema_key_fn is not None and not callable(self.schema_key_fn):
+            raise TypeError(
+                f"schema_key_fn must be callable, got {type(self.schema_key_fn).__name__}"
+            )
+        if self.schema_library is not None:
+            # 结构校验（按最小方法集 duck-typing，避免默认路径 import schema_library）：
+            # 缺方法就当场报错，而不是修复到一半 AttributeError。
+            for name in ("lookup", "record", "stats", "degraded", "degradation_report"):
+                if not callable(getattr(self.schema_library, name, None)):
+                    raise TypeError(
+                        "schema_library must provide a callable "
+                        f"{name}(); got {type(self.schema_library).__name__}"
+                    )
 
     @classmethod
     def v1(cls, **overrides) -> "RepairPolicy":
@@ -519,6 +916,188 @@ def narrow_candidates(claim: Claim, op: str) -> list[tuple[Claim, dict]]:
 
 
 # --------------------------------------------------------------------------- #
+# 图式库接入（internal-task / SPEC §6 N10「图式单点故障」；契约 IMPL §10）
+#
+# 三条硬约束（不是注释，是设计）：
+#   1. **opt-in**：`schema_library` 与 `schema_key_fn` 任一为 None → 整段不执行，
+#      审计里不出现任何 `schema` 键（默认零变化靠"不写键"实现，而不是写 null）。
+#   2. **命中不跳过执法**：图式只改算子尝试顺序（`_schema_hint_op_order`），
+#      候选集合与谓词不变，每个候选照旧走整套 `enforce()`；结论永远来自执法层。
+#   3. **不造假键**：`schema_key_fn` 返回 None 时**不构造**替代键、不记库统计，
+#      只在审计里记 `fallback + no_schema_key`（图式库统计口径因此少这一样本，见 §10.9）。
+# --------------------------------------------------------------------------- #
+def _schema_enabled(repair_policy: "RepairPolicy") -> bool:
+    """图式路径是否执行（两个开关都必须给；默认 False）。"""
+    return (repair_policy.schema_library is not None
+            and repair_policy.schema_key_fn is not None)
+
+
+def _schema_module():
+    """延迟导入图式库。
+
+    `schema_library` 的契约是"不被任何默认路径 import（默认零变化）"——`repair` 本身在默认路径上，
+    所以这里**只能**函数内导入：顶层 import 会让默认路径也加载它（并推翻那条契约）。
+    """
+    from . import schema_library as module  # noqa: PLC0415 - 契约要求的延迟导入
+    return module
+
+
+def _schema_ctx(index: int, cause: str, failed: Sequence[str], context) -> Mapping:
+    """传给 `schema_key_fn` 的上下文映射（**冻结形状**；见 IMPL §10.3）。
+
+    只放"修复链已经算出来的确定性事实"，不含时钟/随机/模型输出；只读视图（写入即 TypeError）。
+    """
+    return MappingProxyType({
+        "index": int(index),
+        "cause": str(cause),
+        "failed": tuple(str(name) for name in failed),
+        "repair_policy_version": REPAIR_POLICY_VERSION,
+        "enforce_policy_version": ENFORCE_POLICY_VERSION,
+        "asserted_scope": _asserted_scope_of(context),
+        "claim_mode": str(getattr(context, "claim_mode", "unspecified") or "unspecified"),
+    })
+
+
+def _schema_hint_op_order(ops: Sequence[str], proof_steps: Sequence[str]) -> tuple[str, ...]:
+    """用图式 `proof_steps` 给算子排序（**只排序**）。
+
+    规则（唯一一条）：`proof_steps` 中**与算子名逐字相等**的项，按其在 `proof_steps` 里的
+    首次出现次序提前；其余算子保持 `narrow_ops` 原相对顺序排在其后。
+    其它步骤文本不解释、不执行、不影响任何判定——图式只是"先试哪把刀"的提示。
+    """
+    ops_t = tuple(ops)
+    position = {op: i for i, op in enumerate(ops_t)}
+    rank: dict[str, int] = {}
+    for step in proof_steps:
+        if step in position and step not in rank:
+            rank[step] = len(rank)
+    tail = len(rank)
+    return tuple(sorted(ops_t, key=lambda op: (rank.get(op, tail), position[op])))
+
+
+def _schema_for_claim(
+    *,
+    index: int,
+    claim: Claim,
+    cause: str,
+    failed: Sequence[str],
+    context,
+    repair_policy: "RepairPolicy",
+    ops: Sequence[str],
+) -> tuple[dict, tuple[str, ...]]:
+    """查询图式库一次，返回 `(claim 级 schema 审计块, 实际算子顺序)`；必要时记账。
+
+    三态（互斥）：
+      * `hit`      → `record("hit")`；算子顺序按 `proof_steps` 重排（**不跳过执法**）；
+      * `fallback` → `record("fallback")`；顺序不变，`fallback_decision()` 结果入审计；
+      * 无法构键   → **不记账**（无键可记，不造假键），只记 `fallback + no_schema_key`。
+    任何异常/类型错误都按失败关闭走 fallback，绝不把"没查成"读成"命中"。
+    """
+    module = _schema_module()
+    block: dict = {
+        "enabled": True,
+        "executed": True,
+        "outcome": None,
+        "reason": None,
+        "error": None,
+        "key": None,
+        "decision": None,
+        "hint_steps": [],
+        "op_order": list(ops),
+        "hint_applied": False,
+    }
+    ctx = _schema_ctx(index, cause, failed, context)
+    try:
+        key = repair_policy.schema_key_fn(claim, ctx)
+    except Exception as exc:  # 调用方函数异常：失败关闭（不猜键、不改判定）
+        block.update(outcome=module.OUTCOME_FALLBACK,
+                     reason=SCHEMA_REASON_KEY_ERROR, error=type(exc).__name__)
+        return block, tuple(ops)
+    if key is None:
+        # 无法构造键：**不构造替代键**（那是伪造匹配），只如实记 fallback 原因。
+        block.update(outcome=module.OUTCOME_FALLBACK, reason=SCHEMA_REASON_NO_KEY)
+        return block, tuple(ops)
+    if not isinstance(key, module.SchemaKey):
+        block.update(outcome=module.OUTCOME_FALLBACK, reason=SCHEMA_REASON_KEY_INVALID,
+                     error=type(key).__name__)
+        return block, tuple(ops)
+
+    block["key"] = key.as_dict()
+    decision = module.fallback_decision(key, repair_policy.schema_library)
+    block["decision"] = decision.as_dict()
+    if decision.needed:
+        repair_policy.schema_library.record(module.OUTCOME_FALLBACK, key)
+        block.update(outcome=module.OUTCOME_FALLBACK, reason=decision.reason)
+        return block, tuple(ops)
+    # 命中：只做排序提示（不解释 proof_steps、不省任何谓词）
+    hinted = tuple(step for step in decision.entry.proof_steps if step in tuple(ops))
+    order = _schema_hint_op_order(ops, decision.entry.proof_steps)
+    repair_policy.schema_library.record(module.OUTCOME_HIT, key)
+    block.update(outcome=module.OUTCOME_HIT, hint_steps=list(hinted),
+                 op_order=list(order), hint_applied=order != tuple(ops))
+    return block, order
+
+
+def _schema_skip_fields(repair_policy: "RepairPolicy", *, reason: str) -> dict:
+    """未进入收窄路径的 claim 的 schema 字段（默认关返回空 dict → 不写键）。"""
+    if not _schema_enabled(repair_policy):
+        return {}
+    return {"schema": {
+        "enabled": True,
+        "executed": False,
+        "outcome": None,
+        "reason": reason,
+        "error": None,
+        "key": None,
+        "decision": None,
+        "hint_steps": [],
+        "op_order": list(repair_policy.narrow_ops),
+        "hint_applied": False,
+    }}
+
+
+def _schema_document_block(repair_policy: "RepairPolicy", *, executed: bool,
+                           reason: str = "") -> Optional[dict]:
+    """顶层 `audit["schema"]`（默认关 → None，**不写键**）。
+
+    `degraded` 是告警数据，不是降级动作：本模块不会因为回落率高而改判定/删句/放弃修复。
+    """
+    library = repair_policy.schema_library
+    if library is None:
+        return None
+    module = _schema_module()
+    stats = library.stats()
+    report = library.degradation_report()
+    degraded = library.degraded()
+    if degraded is None:
+        degraded_out = None
+    elif module.is_unmeasured(degraded):
+        degraded_out = "unmeasured"
+    else:
+        degraded_out = degraded.as_dict()
+    coverage = library.coverage()
+    return {
+        "enabled": True,
+        "executed": bool(executed),
+        "reason": reason or None,
+        "stats": {"hits": stats.hits, "fallbacks": stats.fallbacks,
+                  "misses": stats.misses, "total": stats.total},
+        "coverage": None if module.is_unmeasured(coverage) else float(coverage),
+        "degradation": report,
+        "degraded": degraded_out,
+    }
+
+
+def _attach_schema(audit: dict, repair_policy: "RepairPolicy", *, executed: bool,
+                   reason: str = "") -> dict:
+    """给已有的 repair 审计挂 `schema` 块（默认关时不挂 → 逐字节不变）。"""
+    block = _schema_document_block(repair_policy, executed=executed, reason=reason)
+    if block is not None:
+        audit["schema"] = block
+    return audit
+
+
+# --------------------------------------------------------------------------- #
 # 编排层
 # --------------------------------------------------------------------------- #
 def _enforce(ledger, claim: Claim, policy: SkeletonPolicy, context) -> object:
@@ -611,8 +1190,14 @@ def _repair_one_claim(
     question: str,
     replay,
     budget: dict,
+    obligation_key: Optional[bytes] = None,
 ) -> tuple[Optional[Segment], dict]:
-    """修一个 claim：重生成（有生成器时）→ 收窄 → 终态。返回 (replacement|None, audit entry)。"""
+    """修一个 claim：重生成（有生成器时）→ 收窄 → 终态。返回 (replacement|None, audit entry)。
+
+    `obligation_key`（P5，internal-task）：给出时对每个收窄候选算 `obligation_set_signature`
+    并做子集校验；**校验失败 → 该候选不采纳**（失败关闭）。默认 `None` = 不做任何签名工作，
+    审计里三个签名列写 `None`、`narrowing_violations` 写 0，判定与改动前逐字节相同。
+    """
     seg = segments[index]
     claim = claim_from_segment(seg, ledger=ledger)
     initial = _enforce(ledger, claim, policy, context)
@@ -629,6 +1214,11 @@ def _repair_one_claim(
         "terminal_register": None,
         "regenerated": False,
         "narrowed_from": None,
+        # P5（SPEC §5）：签名列紧邻 narrowed_from；无密钥一律 None（不做"空密钥签名"）
+        "obligation_set_signature": None,
+        "narrowing_prev_signature": None,
+        "narrowing_verified": None,
+        "narrowing_violations": 0,
     }
     current = claim
     accepted_result = None
@@ -705,9 +1295,30 @@ def _repair_one_claim(
             # 重生成仍 rejected → 用再生文本继续收窄（§2.1 的 `regenerating → rechecking`）
 
     # ---- 阶段 B：收窄（只删不改；每个候选整套重执法）----
+    # 图式库（opt-in）：只在**进入收窄**时查询一次；命中只改算子顺序，不删候选、不省谓词。
+    ops: tuple[str, ...] = tuple(repair_policy.narrow_ops)
+    if accepted_result is not None:
+        entry.update(**_schema_skip_fields(repair_policy, reason="already_accepted"))
+    elif cause not in NARROWABLE_CAUSES:
+        entry.update(**_schema_skip_fields(repair_policy, reason="cause_not_narrowable"))
+    elif _schema_enabled(repair_policy):
+        schema_block, ops = _schema_for_claim(
+            index=index, claim=current, cause=cause,
+            failed=entry["initial"]["failed"], context=context,
+            repair_policy=repair_policy, ops=ops,
+        )
+        entry["schema"] = schema_block
     if accepted_result is None and cause in NARROWABLE_CAUSES:
+        # P5 的"收窄前"基线：当前 claim（可能已被重生成替换）的义务集。整个阶段 B 内
+        # `current` 只在候选被采纳时变（随即 break），所以这两个值算一次就够。
+        prev_set = prev_sig = None
+        if obligation_key is not None:
+            prev_set = build_obligation_set(
+                current, policy=policy, context=context, rec=_safe_rec(ledger, current))
+            prev_sig = sign_obligation_set(prev_set, obligation_key)
+            entry["narrowing_prev_signature"] = prev_sig
         ops_done = 0
-        for op in repair_policy.narrow_ops:
+        for op in ops:
             if ops_done >= repair_policy.max_narrow_ops:
                 break
             ops_done += 1
@@ -722,8 +1333,28 @@ def _repair_one_claim(
                     "cause_after": result.rejected_cause,
                     "failed_after": _failed_names(result),
                     "accepted": False,
+                    # P5：每候选一条义务集签名 + 子集校验结果（无密钥 → 双 None）
+                    "obligation_set_signature": None,
+                    "narrowing_verified": None,
                 }
+                narrowing_ok = True
+                if obligation_key is not None:
+                    next_set = build_obligation_set(
+                        candidate, policy=policy, context=context,
+                        rec=_safe_rec(ledger, candidate))
+                    next_sig = sign_obligation_set(next_set, obligation_key)
+                    verdict = verify_narrowing(prev_sig, prev_set, next_sig, next_set,
+                                               key=obligation_key)
+                    attempt_rec["obligation_set_signature"] = next_sig
+                    attempt_rec["narrowing_verified"] = verdict.ok
+                    narrowing_ok = verdict.ok
+                    if not verdict.ok:
+                        # 失败关闭：义务集被替换（加义务/换版本/改阈值/改强弱）→ 不采纳该候选
+                        attempt_rec["narrowing_violation"] = verdict.reason
+                        entry["narrowing_violations"] += 1
                 entry["attempts"].append(attempt_rec)
+                if not narrowing_ok:
+                    continue
                 if result.verdict != "rejected":
                     attempt_rec["accepted"] = True
                     current = candidate
@@ -741,6 +1372,14 @@ def _repair_one_claim(
             "text_sha256": _sha256(claim.text or ""),
             "cites": [c.anchor_id for c in _content_cites(claim)],
         }
+        if obligation_key is not None:
+            # 终态采纳那次执法所用 claim（= 收窄后的 current）的义务集签名
+            entry["obligation_set_signature"] = sign_obligation_set(
+                build_obligation_set(current, policy=policy, context=context,
+                                     rec=_safe_rec(ledger, current)),
+                obligation_key)
+            if entry["narrowing_prev_signature"] is not None:
+                entry["narrowing_verified"] = True
         replacement = Segment("claim", current.text, tuple(_content_cites(current)),
                               current.asserted_speaker)
         return replacement, entry
@@ -762,19 +1401,31 @@ def run_repair(
     evidence_pool: Optional[Sequence[tuple[str, str]]] = None,
     replay: Optional[Mapping[str, RepairResponse]] = None,
     clock: Optional[Callable[[], float]] = None,
+    obligation_key: Optional[bytes] = None,
 ) -> RepairResult:
     """修复链入口（确定性编排；模型只能经注入 `regenerator` 出现）。
 
     `replay`：request.sha256 → RepairResponse 的冻结映射（评测/单测重放；缺失该请求 = 不修）。
     `clock`：只在给出时记录 `ms`（运行审计）；确定性重放请传 `None`（默认）。
+    `obligation_key`：P5（SPEC §5）义务集签名的密钥；`None`（默认）= 不启用，签名列全 `None`、
+    判定与审计其余字段与未加该能力前逐字节相同（契约 `docs/REPAIR-CHAIN-IMPL.md` §9）。
+    图式库（IMPL §10）走 `repair_policy.schema_library` / `schema_key_fn`（两者都非 None 才执行）；
+    默认 `None` → 审计里**不出现** `schema` 键，与未加该能力前逐字节相同。
+
+    侧信道提示：图式库是**可变对象**，`run_repair` 会调用它的 `record()`（命中/未命中记账）。
+    因此"同输入 → 同审计"只在**同一个库的同一统计状态**下成立；审计里的 `audit["schema"].stats`
+    是本次运行后的快照（含本次记账），跨运行比较请比较 `claims[].schema.outcome` 而非累计计数。
     """
     pol = policy or SkeletonPolicy()
     rp = repair_policy or RepairPolicy()
+    if obligation_key is not None:
+        obligation_key = _require_key(obligation_key)  # 非法密钥显式报错，不静默关掉
     seg_list = list(segments)
     baseline = emit_answer(seg_list, ledger, policy=pol, context=context)
 
     if not rp.enabled:
         audit = _disabled_audit(baseline, baseline, "policy_disabled")
+        _attach_schema(audit, rp, executed=False, reason="policy_disabled")
         return RepairResult(tuple(seg_list), audit, baseline.text, baseline.audit)
 
     started = clock() if clock is not None else None
@@ -786,6 +1437,8 @@ def run_repair(
             "repair_state": decision["state"],
             "rejected_count": decision["rejected_count"],
         })
+        _attach_schema(audit, rp, executed=False,
+                       reason=str(decision.get("reason") or decision["state"]))
         return RepairResult(tuple(seg_list), audit, baseline.text, baseline.audit)
 
     if evidence_pool is None:
@@ -810,7 +1463,11 @@ def run_repair(
                             "failed": list(target.get("failed") or ())},
                 "attempts": [], "terminal": "dropped", "terminal_register": "unknown",
                 "regenerated": False, "narrowed_from": None,
+                # P5 签名列：跳过路径没有采纳判定，一律 None（与主路径同 schema）
+                "obligation_set_signature": None, "narrowing_prev_signature": None,
+                "narrowing_verified": None, "narrowing_violations": 0,
                 "skipped": "claim_unbuildable",
+                **_schema_skip_fields(rp, reason="claim_unbuildable"),
             })
             continue
         if not probe_result.coverage.get("full_checks_ran"):
@@ -822,7 +1479,10 @@ def run_repair(
                             "failed": _failed_names(probe_result)},
                 "attempts": [], "terminal": "dropped", "terminal_register": "unknown",
                 "regenerated": False, "narrowed_from": None,
+                "obligation_set_signature": None, "narrowing_prev_signature": None,
+                "narrowing_verified": None, "narrowing_violations": 0,
                 "skipped": "coverage_incomplete",
+                **_schema_skip_fields(rp, reason="coverage_incomplete"),
             })
             continue
         if rp.max_total_ms is not None and started is not None and clock is not None:
@@ -833,6 +1493,7 @@ def run_repair(
             index=index, segments=seg_list, target=target, ledger=ledger, policy=pol,
             context=context, repair_policy=rp, regenerator=regenerator,
             evidence_pool=evidence_pool, question=question, replay=replay, budget=budget,
+            obligation_key=obligation_key,
         )
         claim_audits.append(claim_audit)
         if replacement is not None:
@@ -895,4 +1556,5 @@ def run_repair(
             "truncated_targets": decision["truncated"],
         },
     }
+    _attach_schema(audit, rp, executed=True)
     return RepairResult(tuple(seg_list), audit, final.text, final.audit)

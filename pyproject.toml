@@ -4,13 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memory-kernel"
-version = "0.1.0"
-description = "Deterministic citation enforcement for long-term memory (append-only ledger + enforcement layer)."
+version = "0.2.0"
+description = "Self-hosted memory, retrieval, recall and citation verification"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "memory-kernel contributors" }]
-dependencies = []
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+dense = ["onnxruntime", "tokenizers"]
+crypto = ["cryptography"]
 
 [tool.setuptools]
-packages = ["memory_kernel"]
+include-package-data = false
+packages = ["memory_kernel", "planz_api", "planz_dedup", "planz_ingest", "planz_recall", "planz_retention", "planz_retrieval", "planz_slotstore"]
+
+[tool.setuptools.package-data]
+planz_api = ["demo.html", "openapi.json"]

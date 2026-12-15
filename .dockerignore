@@ -1,0 +1,15 @@
+**
+!LICENSE
+!NOTICE
+!README.md
+!pyproject.toml
+!memory_kernel/
+!memory_kernel/*.py
+!planz_*/
+!planz_*/*.py
+!planz_api/demo.html
+!planz_api/openapi.json
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/data/

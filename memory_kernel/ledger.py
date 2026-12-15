@@ -11,10 +11,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from .canon import (
     DOMAIN_PAYLOAD,
@@ -29,6 +30,8 @@ from .canon import (
 )
 
 ZERO_HASH = "0" * 64
+
+logger = logging.getLogger("memory_kernel.ledger")
 
 
 class LedgerError(Exception):
@@ -128,11 +131,39 @@ class AnchorRecord:
     is_complete: Optional[bool] = None
     finish_reason: Optional[str] = None
     delivered_sha256: Optional[str] = None
+    # ---- internal-task（2026-11-20）：记录发生时间（ISO-8601 UTC，`Z` 结尾；默认 None = 旧记录/未提供） ----
+    # 语义：**这条记录对应的对话发生在什么时候**（代理收到请求的时点），不是落盘时间。
+    # 存在时纳入 payload → 参与 payload_hash/signature/record_hash（改时间戳 = 验签失败）；
+    # 缺省时与之前逐字节一致（旧账本/冻结指纹不变）。跨会话排序（"昨天/上次"）靠它。
+    occurred_at: Optional[str] = None
+    # ---- 记账门槛（docs/LEDGER-AUDIT-2026-11-24.md R5，2026-11-24） ----
+    # 语义：该记录能否作为**检索证据**。只由代理层对 assistant 最终答复写 False
+    # （会话历史仍可读，但不能当作"用户断言/事实证据"召回）。
+    # 缺省 None = 旧记录 / user / tool 记录（不写字段、不改变既有哈希与序列化字节）；
+    # 存在时纳入 payload → 参与 payload_hash/signature/record_hash（篡改 = 验签失败）。
+    evidence_eligible: Optional[bool] = None
+    # ---- 会话归属（第 3 步：检索分层 + 来源标注，2026-11-24） ----
+    # 语义：这条记录由**哪个工作台会话**的那次模型调用产生（宿主的 `s_<16hex>`，
+    # 经代理请求头 `X-Agent-Session` 传入；不是 `source_id`/`episode_id` 那套代理侧身份）。
+    # 缺省 None = 旧记录 / 调用方没带头（历史数据不回填 → 检索侧归入"来源未知"）；
+    # 存在时纳入 payload → 参与 payload_hash/signature/record_hash（篡改 = 验签失败）；
+    # 缺省时与加该字段前**逐字节一致**（旧账本可读、链校验不变）。
+    session_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         # 原子性校验放在记录构造处：任何构造路径（append / append_batch / _load / 直接构造）
         # 都不可能产生"半套完整性证据"这种不可审计状态。
         check_completeness_triple(self.is_complete, self.finish_reason, self.delivered_sha256)
+        # 会话归属（第 3 步）：只接受非空字符串或 None（None = 旧记录/未提供）。
+        # 校验放在构造处 → 非法输入在任何写路径（append / append_batch / 读盘）都被拒绝，
+        # 不会先写盘再报错（append 构造记录时尚未产生文件副作用）。
+        if self.session_id is not None and (
+            not isinstance(self.session_id, str) or not self.session_id
+        ):
+            raise ValueError(
+                "session_id must be a non-empty str or None, "
+                f"got {self.session_id!r}"
+            )
 
     @property
     def length(self) -> int:
@@ -191,6 +222,16 @@ def _payload_fields(rec: AnchorRecord) -> tuple[str, ...]:
             rec.finish_reason or "",
             rec.delivered_sha256 or "",
         )
+    if rec.occurred_at is not None:
+        base = base + (rec.occurred_at,)
+    if rec.evidence_eligible is not None:
+        base = base + (
+            "evidence_eligible=" + ("true" if rec.evidence_eligible else "false"),
+        )
+    # 会话归属（第 3 步）：只在存在时纳入 payload（旧记录逐字节不变）。
+    # 域名内前缀避免与其它字段的值混淆（例如 session_id 恰好等于证据文本）。
+    if rec.session_id is not None:
+        base = base + ("session_id=" + rec.session_id,)
     return base
 
 
@@ -207,19 +248,113 @@ def signature(rec: AnchorRecord, key: bytes) -> str:
 
 
 class AnchorLedger:
-    """JSONL 只追加账本。构造时校验整条链。"""
+    """JSONL 只追加账本。构造时校验整条链。
 
-    def __init__(self, path: os.PathLike | str | None, key: bytes, *, verify_chain: bool = True) -> None:
+    读取审计（A 模式：不删不加密，但要留痕，见 `docs/MEMORY-FORGET-CONTRACT.md` §6）：
+    `audit` 是**可选**回调 `Callable[[dict], None]`，默认 `None`（行为与之前完全一致、
+    不产生任何 I/O）。传入时，**每次真正读盘**（构造期加载 / 后续任何 `_load`）
+    回调**恰好一次**，参数是本次读盘的事实：
+
+    ```python
+    {"path": "data/ledger.jsonl", "records": 548,
+     "seq_range": [0, 547], "bytes": 582744, "verify_chain": True}
+    ```
+
+    * `reason`/`ts`/`actor` 不在这里补：core 不知道"为什么读"，也不读时钟——
+      由产品面（`planz_api.audit`）补成完整审计行；
+    * 回调抛任何异常都**只 warning**，读取照常成功（审计是观测面，不是读取路径的依赖）；
+    * 纯内存读（`records` / `get` / `__iter__` / `__len__` / `tip_hash`）**不回调**——
+      重复访问同一实例不会刷屏；
+    * 读盘事实另存 `last_read_report()`：`planz_api` 在账本实例先于 service 构造时
+      （CLI 的 `RefreshingLedger` 路径）用它补 `service_start` 一条，不重复读盘。
+    """
+
+    def __init__(
+        self,
+        path: os.PathLike | str | None,
+        key: bytes,
+        *,
+        verify_chain: bool = True,
+        audit: Optional[Callable[[dict], None]] = None,
+    ) -> None:
         if len(key) < 16:
             raise ValueError("store key must be >= 16 bytes")
         self._key = bytes(key)
         self._path = Path(path) if path is not None else None
         self._records: list[AnchorRecord] = []
         self._by_id: dict[str, AnchorRecord] = {}
+        # ---- 读取审计状态（默认全空 = 与加审计前完全一致） ------------------ #
+        self._verify_chain_enabled = bool(verify_chain)
+        self._audit: Optional[Callable[[dict], None]] = None
+        self._audit_reported = False          # 最近一次读盘是否已经报告过
+        self._last_read_report: Optional[dict] = None
+        self.set_audit(audit)
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.exists():
                 self._load(verify_chain=verify_chain)
+
+    # ---- 读取审计（A 模式：不删不加密，但要留痕） ------------------------ #
+    def set_audit(self, audit: Optional[Callable[[dict], None]]) -> None:
+        """绑定/替换读盘审计回调（`None` = 关闭；非法类型 → `TypeError`）。
+
+        `planz_api.MemoryService` 用它在**已构造**的账本上注入审计（账本实例可能由 CLI
+        先建好）。绑定前已经发生过的读盘不会自动补报——调用方可用
+        `last_read_report()` + `mark_read_audited()` 决定是否补一条 `service_start`。
+        """
+        if audit is not None and not callable(audit):
+            raise TypeError(f"audit must be callable, got {type(audit).__name__}")
+        self._audit = audit
+
+    @property
+    def path(self) -> Optional[Path]:
+        """账本文件路径（纯内存账本为 `None`）。读取审计/运维定位用。"""
+        return self._path
+
+    @property
+    def verify_chain_enabled(self) -> bool:
+        """本实例读盘时是否做整链校验。
+
+        子类自读盘时通常把该开关放在自己的属性里（如 `RefreshingLedger._verify_chain`），
+        这里优先读子类值，保证审计行写的 `verify_chain` 是**实际生效值**。
+        """
+        return bool(getattr(self, "_verify_chain", self._verify_chain_enabled))
+
+    @property
+    def audit_reported(self) -> bool:
+        """最近一次读盘是否已经产生过审计（`False` = 还没人报告过）。"""
+        return self._audit_reported
+
+    def mark_read_audited(self) -> None:
+        """标记"最近一次读盘已报告"（服务层补 `service_start` 后用，避免重复补报）。"""
+        self._audit_reported = True
+
+    def last_read_report(self) -> Optional[dict]:
+        """最近一次**真正读盘**的审计事实（副本；未读盘 → `None`）。"""
+        return None if self._last_read_report is None else dict(self._last_read_report)
+
+    def _record_read(self, *, records: int, seq_range: Optional[tuple[int, int]],
+                     bytes_read: int) -> None:
+        """记录一次成功读盘的事实；有回调则回调一次（异常只 warning）。"""
+        report: dict = {
+            "path": str(self._path),
+            "records": int(records),
+            "bytes": int(bytes_read),
+            "verify_chain": bool(self._verify_chain_enabled),
+        }
+        # 空账本没有 seq 可报：不写 `seq_range`（不编 [0,-1] 这种假区间）
+        if seq_range is not None:
+            report["seq_range"] = [int(seq_range[0]), int(seq_range[1])]
+        self._last_read_report = report
+        callback = self._audit
+        if callback is None:
+            return
+        self._audit_reported = True
+        try:
+            callback(dict(report))
+        except Exception as exc:  # 审计写入失败绝不影响账本读取：只 warning
+            logger.warning("ledger read audit callback failed (read continues): %s: %s",
+                           type(exc).__name__, exc)
 
     # ---- 读 ----
     def __len__(self) -> int:
@@ -231,6 +366,15 @@ class AnchorLedger:
     @property
     def records(self) -> tuple[AnchorRecord, ...]:
         return tuple(self._records)
+
+    @property
+    def tip_hash(self) -> Optional[str]:
+        """链尖哈希 = 最后一条记录的 `record_hash`；空账本 → None。
+
+        纯内存读（O(1)），无 I/O、无时钟。internal-task 用它派生审计抽样 seed：
+        账本一变（append/加载新链）seed 就变，不允许离线预计算抽样结果。
+        """
+        return self._records[-1].record_hash if self._records else None
 
     def get(self, anchor_id: str) -> AnchorRecord:
         rec = self._by_id.get(anchor_id)
@@ -263,6 +407,9 @@ class AnchorLedger:
         is_complete: Optional[bool] = None,
         finish_reason: Optional[str] = None,
         delivered_sha256: Optional[str] = None,
+        occurred_at: Optional[str] = None,
+        evidence_eligible: Optional[bool] = None,
+        session_id: Optional[str] = None,
     ) -> AnchorRecord:
         """追加一条记录。
 
@@ -274,6 +421,12 @@ class AnchorLedger:
         Plan Z C1 完整性三元组（均可省略，省略时与 C1 之前逐字节一致）：
         `is_complete / finish_reason / delivered_sha256`——**原子**（全缺或全有，半套 ValueError），
         存在时纳入 payload（参与 payload_hash / signature / record_hash）。
+
+        记账门槛（R5）：`evidence_eligible` 省略（None）时与加该字段前逐字节一致；
+        传 False 表示"这条记录不作为检索证据"，仅在存在时写盘/参与签名。
+
+        会话归属（第 3 步）：`session_id` 省略（None）时与加该字段前逐字节一致；
+        传入时写入 L0 并纳入 payload/签名（供检索侧区分"本会话 / 跨会话 / 来源未知"）。
         """
         attribution = (writer_id, key_epoch, writer_seq, submission_hash)
         if any(v is not None for v in (writer_id, writer_seq, submission_hash)) or key_epoch != 0:
@@ -313,6 +466,9 @@ class AnchorLedger:
             is_complete=is_complete,
             finish_reason=finish_reason,
             delivered_sha256=delivered_sha256,
+            occurred_at=occurred_at,
+            evidence_eligible=evidence_eligible,
+            session_id=session_id,
         )
         rec = replace(base, record_hash=record_hash(base), signature=signature(base, self._key))
         if self._path is not None:
@@ -360,6 +516,9 @@ class AnchorLedger:
                 is_complete=is_complete,
                 finish_reason=finish_reason,
                 delivered_sha256=delivered_sha256,
+                occurred_at=item.get("occurred_at"),
+                evidence_eligible=item.get("evidence_eligible"),
+                session_id=item.get("session_id"),
             )
             rec = replace(base, record_hash=record_hash(base), signature=signature(base, self._key))
             built.append(rec)
@@ -408,12 +567,17 @@ class AnchorLedger:
 
     def _load(self, *, verify_chain: bool) -> None:
         prev = ZERO_HASH
+        bytes_read = 0
+        first_seq: Optional[int] = None
+        last_seq: Optional[int] = None
         with self._path.open("rb") as fh:
             for idx, raw in enumerate(fh):
-                raw = raw.strip()
-                if not raw:
+                # 读盘字节按**实际消费的原始行**计（含空行/换行）：与文件大小一致
+                bytes_read += len(raw)
+                stripped = raw.strip()
+                if not stripped:
                     continue
-                obj = json.loads(raw)
+                obj = json.loads(stripped)
                 try:
                     rec = AnchorRecord(
                         seq=int(obj["seq"]),
@@ -437,11 +601,18 @@ class AnchorLedger:
                         is_complete=obj.get("is_complete"),
                         finish_reason=obj.get("finish_reason"),
                         delivered_sha256=obj.get("delivered_sha256"),
+                        # internal-task：旧文件缺该键 → None（旧账本可读、链校验不变）
+                        occurred_at=obj.get("occurred_at"),
+                        # 记账门槛 R5：旧文件缺该键 → None（旧账本可读、链校验不变）
+                        evidence_eligible=obj.get("evidence_eligible"),
+                        # 会话归属（第 3 步）：旧文件缺该键 → None（旧账本可读、链校验不变）
+                        session_id=obj.get("session_id"),
                     )
                 except ValueError as exc:
-                    # 文件里出现"半套完整性证据" = 账本损坏，按链断裂显式报错，不静默修补
+                    # 文件里出现"半套完整性证据"或非法可选字段 = 账本损坏，
+                    # 按链断裂显式报错，不静默修补。
                     raise ChainBroken(int(obj.get("seq", idx)), str(obj.get("id", "")),
-                                      f"invalid completeness triple: {exc}") from exc
+                                      f"invalid record: {exc}") from exc
                 if verify_chain:
                     if rec.seq != idx:
                         raise ChainBroken(rec.seq, rec.id, "non-contiguous seq")
@@ -452,8 +623,17 @@ class AnchorLedger:
                     if rec.prev_hash != prev:
                         raise ChainBroken(rec.seq, rec.id, "prev_hash mismatch")
                     prev = rec.record_hash
+                if first_seq is None:
+                    first_seq = rec.seq
+                last_seq = rec.seq
                 self._records.append(rec)
                 self._by_id[rec.id] = rec
+        # 一次成功读盘 → 一次审计回调（失败/半途抛 ChainBroken 时不报：那不是"读到了什么"）
+        self._record_read(
+            records=len(self._records),
+            seq_range=(first_seq, last_seq) if first_seq is not None else None,
+            bytes_read=bytes_read,
+        )
 
 
 def record_to_json(rec: AnchorRecord) -> dict:
@@ -483,4 +663,13 @@ def record_to_json(rec: AnchorRecord) -> dict:
         out["is_complete"] = rec.is_complete
         out["finish_reason"] = rec.finish_reason
         out["delivered_sha256"] = rec.delivered_sha256
+    # internal-task：发生时间只在存在时输出（旧记录逐字节不变）
+    if rec.occurred_at is not None:
+        out["occurred_at"] = rec.occurred_at
+    # 记账门槛 R5：证据资格只在显式给出时输出（旧记录逐字节不变）
+    if rec.evidence_eligible is not None:
+        out["evidence_eligible"] = rec.evidence_eligible
+    # 会话归属（第 3 步）：只在显式给出时输出（旧记录逐字节不变）
+    if rec.session_id is not None:
+        out["session_id"] = rec.session_id
     return out

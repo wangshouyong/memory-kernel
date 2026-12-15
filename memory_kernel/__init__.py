@@ -91,7 +91,89 @@ from .pipeline import (
     prewarm_ledger,
 )
 from .registers import REGISTERS, register_of, render
-from .audit import ContaminationReport, required_sample, stratified_sample, wilson_ci
+# SPEC §3.3「锁定时刻」（internal-task）：发射锁定快照 = 纯函数 + 注入式 sink（core 不落盘）
+from .emission_lock import (
+    SNAPSHOT_SCHEME,
+    IntegrityEvent,
+    LockedSnapshot,
+    SnapshotPolicy,
+    build_snapshot,
+    is_snapshot_intact,
+    record_integrity_event,
+    snapshot_hash_of,
+)
+# tamper-evident 外锚替代（internal-task，`docs/ANCHOR-VERIFY.md`）：checkpoint 根 + 校验
+from .anchor_root import (
+    CHECKPOINT_VERSION,
+    Checkpoint,
+    CheckpointVerification,
+    checkpoint_root,
+    make_checkpoint,
+    verify_checkpoint,
+)
+# SPEC §2.3 U2 未锚定窗口（internal-task，`docs/UNANCHORED-WINDOW.md`）：纯状态机 + cap
+from .unanchored import (
+    ANCHOR_DEGRADE_REASONS,
+    ANCHOR_STATUSES,
+    AnchorCap,
+    AnchorStatus,
+    AnchorWindowState,
+    CircuitBreakerAdvice,
+    CircuitBreakerThresholds,
+    cap_for_seq,
+    cap_for_seqs,
+    cap_of,
+    circuit_breaker_recommended,
+    reconcile,
+    register_write,
+    window_metrics,
+)
+# SPEC §4.3 硬规则（internal-task，`docs/EMISSION-CONTRACT.md` §4.3）：双命名空间 / 负证据 /
+# 经验注册表 / 参数知识标签。纯 dataclass + 纯函数，无 I/O/时钟。
+from .associations import (
+    ASSOCIATION_SCHEME,
+    AnchorRefForbidden,
+    AssociationClaim,
+    AssociationExpansion,
+    CalibrationRecord,
+    CombinedAssertionPolicy,
+    ExperienceEntry,
+    ExperienceRegistry,
+    Expansion,
+    NegativeEvidence,
+    ParametricLabel,
+    parse_ref,
+)
+# SPEC §6 N10（internal-task，`docs/SCHEMA-LIBRARY.md`）：图式库结构精确匹配 + fallback 覆盖率。
+from .schema_library import (
+    SCHEMA_LIBRARY_SCHEME,
+    FallbackDecision,
+    SchemaEntry,
+    SchemaKey,
+    SchemaLibrary,
+)
+from .audit import (
+    ContaminationReport,
+    MergeEntry,
+    MergeResult,
+    SamplingConfig,
+    SamplingDecision,
+    SamplingPlan,
+    StratumPlan,
+    UnmeasuredStratum,
+    config_fingerprint,
+    decision_seed,
+    emit_sampling_plan,
+    merge_sparse_strata,
+    plan_stratified_sampling,
+    predicate_signature,
+    required_sample,
+    risk_bucket,
+    sampling_decision,
+    stratified_sample,
+    stratum_key,
+    wilson_ci,
+)
 from .identity import (
     ACTIONS,
     LOCAL_TENANT,

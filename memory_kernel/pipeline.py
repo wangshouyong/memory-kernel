@@ -38,6 +38,23 @@ pipe.prefetch("req-1", question=q, records=recalled, relevance=rrf_scores, now=n
 r1 = pipe.answer("req-1")          # 可能 unrefined
 r2 = pipe.answer("req-1")          # 生成就绪后 gated
 ```
+
+接线（internal-task / WP17）
+────────────────────────
+`AnswerPipeline.__init__` 把此前"已实现、无人传"的能力接成**可选**参数，逐层透传给
+`emit_answer()` / `enforce()`：
+
+| 参数（默认 `None`） | 能力 | 语义 |
+|---|---|---|
+| `sampling` | 确定性审计抽样（internal-task） | 只写 `coverage` 元数据，不改判定/文本 |
+| `snapshot_policy` / `locked_at` / `snapshot_sink` | N5 发射锁定快照（SPEC §3.3） | 文本组装完成后构造一次 `LockedSnapshot` 并调 sink；`locked_at` 必须调用方给 |
+| `anchor_state` / `anchor_seq_of` | U2 未锚定窗口（SPEC §2.3） | 非 anchored 记录一律不得 `verified` |
+| `negative_evidence` | §4.3 负证据（`search_empty` 可证伪） | 只在 `rejected_cause="search_empty"` 的 audit 里追加摘要 |
+| `association` / `experience_registry` | §4.3 联想/经验注册表 | 零 anchor 引用的联想断言走注册表展开 |
+| `combined_assertion_policy` | U10 组合断言语域上限（**待裁决**） | 按 `segment.skeleton_depth` 只降不升 |
+
+**默认全 `None` ⇒ 输出逐字节不变**（`tests/test_pipeline_integration.py` 的 golden 对照）。
+本模块不落盘：快照的持久化只能发生在调用方注入的 `snapshot_sink` 里。
 """
 
 from __future__ import annotations
@@ -49,12 +66,22 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Optional, Sequence
 
+from .associations import (
+    AssociationClaim,
+    CombinedAssertionPolicy,
+    ExperienceRegistry,
+    NegativeEvidence,
+)
+from .audit import SamplingConfig
 from .context_filter import PromptContext, build_prompt_context
 from .emit import EmitResult, emit_answer
+from .emission_lock import SnapshotPolicy
 from .engine_cache import EngineCache
 from .repair import RepairPolicy, RepairResult, run_repair
 from .scenario import CLAIM_MODES, UNSPECIFIED_CLAIM_MODE
 from .skeleton import SkeletonPolicy, entities_for_ledger, idf_for_ledger
+# internal-task：未锚定窗口（SPEC §2.3 U2）——本模块只做类型校验与透传，不做对账/读时钟。
+from .unanchored import AnchorWindowState
 
 __all__ = [
     "FAILED_TEXT",
@@ -181,6 +208,16 @@ class AnswerPipeline:
         repair_policy: Optional[RepairPolicy] = None,
         regenerator: Optional[Callable] = None,
         engine_cache: Optional[EngineCache] = None,
+        sampling=None,
+        anchor_state=None,
+        anchor_seq_of: Optional[Callable] = None,
+        snapshot_policy: Optional[SnapshotPolicy] = None,
+        locked_at=None,
+        snapshot_sink: Optional[Callable] = None,
+        negative_evidence: Optional[NegativeEvidence] = None,
+        association: Optional[AssociationClaim] = None,
+        experience_registry: Optional[ExperienceRegistry] = None,
+        combined_assertion_policy: Optional[CombinedAssertionPolicy] = None,
     ) -> None:
         if not callable(generator):
             raise TypeError("generator must be callable(question, prompt_context) -> segments")
@@ -196,6 +233,61 @@ class AnswerPipeline:
             raise TypeError("regenerator must be callable(RepairRequest) -> RepairResponse, or None")
         if engine_cache is not None and not isinstance(engine_cache, EngineCache):
             raise TypeError("engine_cache must be an EngineCache, or None")
+        # internal-task：审计对照组抽样（None = 未启用 → coverage 标 unmeasured）。
+        # 透传给 emit_answer()/enforce()；只影响 coverage 元数据，不改门控/文本/判定。
+        # 修复链（run_repair）本轮不接线：其内部 enforce 调用不带 sampling（见 AUDIT-SAMPLING-DESIGN §4.4.6）。
+        if sampling is not None and not isinstance(sampling, SamplingConfig):
+            raise TypeError("sampling must be audit.SamplingConfig, or None")
+        self._sampling = sampling
+        # internal-task：未锚定窗口状态（None = 未启用，逐字节零变化）。状态是**不可变值**，
+        # 长生命周期管线可逐次 `answer(..., anchor_state=...)` 覆盖（对账推进后的新状态）。
+        if anchor_state is not None and not isinstance(anchor_state, AnchorWindowState):
+            raise TypeError("anchor_state must be unanchored.AnchorWindowState, or None")
+        if anchor_seq_of is not None and not callable(anchor_seq_of):
+            raise TypeError("anchor_seq_of must be callable(record) -> int seq, or None")
+        self._anchor_state = anchor_state
+        self._anchor_seq_of = anchor_seq_of
+        # ---- internal-task（WP17）：把已实现、此前"未通电"的五组核心能力接进本管线 ----
+        # 全部**默认 None** ⇒ 下面的分支一次都不进 → 输出与接线前逐字节一致。
+        # 本模块只做类型校验 + 透传：不读时钟、不落盘、不重试（sink 的 I/O 由调用方持有）。
+        if snapshot_policy is not None and not isinstance(snapshot_policy, SnapshotPolicy):
+            raise TypeError("snapshot_policy must be emission_lock.SnapshotPolicy, or None")
+        if snapshot_sink is not None and not callable(snapshot_sink):
+            raise TypeError("snapshot_sink must be callable(LockedSnapshot) -> object, or None")
+        snap_on = bool(snapshot_policy is not None and snapshot_policy.enabled)
+        if snap_on and locked_at is None:
+            # 与 emit_answer() 同一口径，但**提前到构造期**失败：不猜时钟、不回落到 0/墙钟。
+            raise ValueError(
+                "snapshot_policy is enabled but locked_at is None: locked_at must be a "
+                "caller-supplied logical clock (this module never reads a wall clock)"
+            )
+        if snapshot_sink is not None and not snap_on:
+            # 有 sink 却没有启用的快照策略 = 永远不会被调用的假接口 → 显式拒绝，不静默当无事。
+            raise ValueError("snapshot_sink given but snapshot_policy is not enabled")
+        self._snapshot_policy = snapshot_policy
+        self._locked_at = locked_at
+        self._snapshot_sink = snapshot_sink
+        if negative_evidence is not None and not isinstance(negative_evidence, NegativeEvidence):
+            raise TypeError("negative_evidence must be associations.NegativeEvidence, or None")
+        self._negative_evidence = negative_evidence
+        if association is not None and not isinstance(association, AssociationClaim):
+            raise TypeError("association must be associations.AssociationClaim, or None")
+        if experience_registry is not None and not isinstance(experience_registry,
+                                                             ExperienceRegistry):
+            raise TypeError("experience_registry must be associations.ExperienceRegistry, or None")
+        if (association is not None and association.experience_refs
+                and experience_registry is None):
+            # 提前失败（core 在 emit 时也会拒绝）：经验引用不走 L0/L1，没有注册表就无法展开。
+            raise ValueError(
+                "association carries experience refs but experience_registry is None"
+            )
+        self._association = association
+        self._experience_registry = experience_registry
+        if combined_assertion_policy is not None and not isinstance(
+                combined_assertion_policy, CombinedAssertionPolicy):
+            raise TypeError(
+                "combined_assertion_policy must be associations.CombinedAssertionPolicy, or None")
+        self._combined_assertion_policy = combined_assertion_policy
         self._generator = generator
         self._ledger = ledger
         self._policy = policy
@@ -264,11 +356,19 @@ class AnswerPipeline:
         return prompt_ctx
 
     # ---- 阶段三（同步门控） --------------------------------------------- #
-    def answer(self, key: str, *, context=None, timeout_ms: float = 0.0) -> PipelineResult:
+    def answer(self, key: str, *, context=None, timeout_ms: float = 0.0,
+               anchor_state=None) -> PipelineResult:
         """取结果：就绪则门控重写（慢在后台，不在同步路径）；未就绪返回 `unrefined`。
 
         `timeout_ms` 仅用于诊断/离线场景；生产同步路径保持 0（不阻塞）。
+
+        `anchor_state`（internal-task）：本轮的未锚定窗口状态；`None`（默认）= 用构造时注入的那个
+        （也为 `None` 时 `emit_answer`/`enforce` 整段不执行 → 与加该参数之前逐字节一致）。
+        状态是不可变值，对账推进后由调用方传新对象进来，本模块不保存/不修改它。
         """
+        state = self._anchor_state if anchor_state is None else anchor_state
+        if state is not None and not isinstance(state, AnchorWindowState):
+            raise TypeError("anchor_state must be unanchored.AnchorWindowState, or None")
         t0 = self._clock()
         with self._lock:
             self._prune_locked()
@@ -305,7 +405,18 @@ class AnswerPipeline:
         emitted: EmitResult = emit_answer(segments, self._ledger, policy=self._policy,
                                           context=context, resolver=self._resolver,
                                           claim_mode=self._claim_mode, idf_model=idf_model,
-                                          cache=self._engine_cache)
+                                          cache=self._engine_cache, sampling=self._sampling,
+                                          anchor_state=state,
+                                          anchor_seq_of=self._anchor_seq_of,
+                                          # internal-task：全部默认 None → 与接线前逐字节一致
+                                          snapshot_policy=self._snapshot_policy,
+                                          locked_at=self._locked_at,
+                                          snapshot_sink=self._snapshot_sink,
+                                          negative_evidence=self._negative_evidence,
+                                          association=self._association,
+                                          experience_registry=self._experience_registry,
+                                          combined_assertion_policy=(
+                                              self._combined_assertion_policy))
         text, audit, repair_meta = emitted.text, tuple(emitted.audit), None
         # internal-task：修复链只对"首轮存在 rejected claim"的文档生效；异步作业不进同步路径。
         # 未启用 repair_policy 时整段不执行 → 结果/键集合逐字节不变。

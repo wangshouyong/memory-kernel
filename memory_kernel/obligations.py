@@ -265,18 +265,35 @@ def apply_obligations(
 
     results: list[PredicateResult] = []
 
-    # 1) verbatim（硬）：引用必须是记录的连续子串，且落在 char_span 内
+    # 1) verbatim（硬）：引用必须是记录的连续子串，且**完整**落在 char_span 内
+    #    坐标口径（SPEC-DECISIONS §2.1「坐标约定」/ §2.2）：`char_span` 与引用 `offset`
+    #    都以 NFC 后的**码点**计，且都是**左闭右开** `[l, r)`。引用占用 `[offset, end)`，
+    #    "落在 char_span 内"的充要条件是 `char_span[0] <= offset` **且** `end <= char_span[1]`：
+    #    最后一个被引码点是 `end - 1`，故右端**相等合法**（`end == char_span[1]` 恰好引到
+    #    窗口末尾），只有 `end > char_span[1]` 才算越界。上界这一项此前**全仓无人校验**
+    #    （只挡了下界 `char_span[0] <= offset`），于是 char_span=(0,10) + span=(5,20) 能过。
+    #    默认路径 char_span 恒为 `(0, len(content))`（ledger.py:300 / :347），上界项被既有的
+    #    `end <= len(rec.content)` 蕴含 → 默认判定逐字节不变；本项只对**显式收窄** char_span
+    #    的记录（例如只锚定来源某一段）生效。
     end = offset + len(quote)
-    in_bounds = 0 <= offset and end <= len(rec.content) and rec.char_span[0] <= offset
-    exact = in_bounds and rec.content[offset:end] == quote
-    results.append(
-        PredicateResult(
-            "verbatim",
-            exact,
-            "hard",
-            "" if exact else f"quote is not the contiguous substring at [{offset},{end})",
-        )
+    cs_l = rec.char_span[0]
+    cs_r = rec.char_span[1]
+    in_bounds = (
+        0 <= offset and end <= len(rec.content) and cs_l <= offset and end <= cs_r
     )
+    exact = in_bounds and rec.content[offset:end] == quote
+    if exact:
+        detail = ""
+    elif end > cs_r and 0 <= offset and end <= len(rec.content) and cs_l <= offset:
+        # 仅新增的失败画像：内容边界与下界都通过，只有右端越出 char_span。
+        # 既有失败画像（下界越界 / 超出 content / 非子串）仍走下面同一条旧文案，逐字节不变。
+        detail = (
+            f"quote span [{offset},{end}) exceeds char_span {rec.char_span!r} "
+            f"(char_span[1]={cs_r})"
+        )
+    else:
+        detail = f"quote is not the contiguous substring at [{offset},{end})"
+    results.append(PredicateResult("verbatim", exact, "hard", detail))
     if not exact:
         return results  # 后面的谓词在非子串上无意义
 

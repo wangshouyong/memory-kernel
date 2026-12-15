@@ -40,15 +40,23 @@ v4.3 起相关性判据从"与 claim 有交集"升级为**增量覆盖**：主�
 确定性
 ────────────────────────────────────────────────────────────────────────────
 按 `claim.supporting` 的**声明顺序**逐条处理，结果顺序固定；无时间/随机/模型/网络/I-O。
+
+§4.3 命名空间（`docs/EMISSION-CONTRACT.md` §4.3.2，`association-v1`）
+────────────────────────────────────────────────────────────────────────────
+`ref:experience/…` 是经验命名空间的引用，**不是** anchor：`check_citation_set` 跳过它
+（`split_citations()` 可把两类引用分开看）。因此"零 anchor 引用、只带经验引用"的联想
+是合法的，不会被 `over_citation_anchor` 误判为伪造引用。anchor 引用的三条校验
+（anchor / verbatim / 增量覆盖）**一条都没有放宽**；`ref:anchor/…` 也不会被翻译成裸 id。
 """
 
 from __future__ import annotations
 
+from .associations import RefKind, parse_ref
 from .ledger import RecordVerificationError
 from .obligations import PredicateResult
 from .skeleton import SkeletonPolicy, content_tokens
 
-__all__ = ["OVER_CITATION_PREDICATES", "check_citation_set"]
+__all__ = ["OVER_CITATION_PREDICATES", "check_citation_set", "split_citations"]
 
 # 本模块可能产出的谓词名（固定顺序；报告层的 failed_predicates 直接用这些名字）
 OVER_CITATION_PREDICATES: tuple[str, ...] = (
@@ -72,6 +80,27 @@ def _quote_at(rec, offset: int, quote: str) -> bool:
 
 def _tokens(text: str, *, zh: bool, policy: SkeletonPolicy) -> set[str]:
     return content_tokens(text, stop_mode=policy.stop_mode, zh=zh)
+
+
+def _is_experience_ref(anchor_id) -> bool:
+    """`ref:experience/…`（严格解析成功且命名空间为 experience）⇒ True。"""
+    ref = parse_ref(anchor_id)
+    return ref is not None and ref.kind is RefKind.EXPERIENCE
+
+
+def split_citations(citations) -> tuple[tuple, tuple]:
+    """把 citations 拆成 `(anchor 引用, experience 引用)`（顺序各自保持）。
+
+    §4.3 第 3 条的只读辅助：association 的**零 anchor 引用**是合法的——它的引用全部落在
+    第二个返回值里；引用集义务只针对第一个返回值。不做任何放宽/翻译。
+    """
+    anchors, experiences = [], []
+    for cit in tuple(citations or ()):
+        if _is_experience_ref(getattr(cit, "anchor_id", "")):
+            experiences.append(cit)
+        else:
+            anchors.append(cit)
+    return tuple(anchors), tuple(experiences)
 
 
 def check_citation_set(
@@ -115,6 +144,14 @@ def check_citation_set(
 
     results: list[PredicateResult] = []
     for idx, sup in enumerate(supporting):
+        # SPEC §4.3 第 3 条（`docs/EMISSION-CONTRACT.md` §4.3.2）：`ref:experience/…` 是
+        # **经验命名空间**的引用，不是 anchor 引用，不属于引用集义务（经验引用由
+        # `associations.ExperienceRegistry` 展开，不走 L0/L1）。跳过它 = 放行合法的联想引用；
+        # 这**不是**放宽 anchor 校验：下面 anchor/verbatim/增量覆盖三条对 anchor 引用一字未改
+        # （不存在的 anchor 仍 hard `over_citation_anchor`），`ref:anchor/…` 也不会被"翻译"
+        # 成裸 id（不猜）。
+        if _is_experience_ref(getattr(sup, "anchor_id", "")):
+            continue
         try:
             rec = ledger.get(sup.anchor_id)
         except RecordVerificationError as exc:

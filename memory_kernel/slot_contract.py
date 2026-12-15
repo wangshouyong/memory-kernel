@@ -11,7 +11,7 @@
   事件之间用 `prev_event_hash` 组成只追加 hash 链（与账本同款思路）。
 
 **存储实现必须在 core 之外**：append-only JSONL + 同款 hash 链的生产实现放
-`production package/`（顶层包，owner 待裁决）；私有参考实现在工具目录（未进 core）。
+`planz_slotstore/`（顶层包，owner 待裁决）；私有参考实现在工具目录（未进 core）。
 本批**不把 slot 接入 `enforce()` 判定**——槽精度未达 `current_basis` 门槛
 （模型抽取 verified attr 92.27%，规则基线 0.212），接入需另立任务并通过 95% 门槛 + 人工冻结集。
 
@@ -29,11 +29,10 @@ C6 附注
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
-from .canon import digest
+from .canon import canonical_json as _encode_json, digest
 
 __all__ = [
     "DOMAIN_SLOT_EVENT",
@@ -91,7 +90,7 @@ def _check_span(value: Any, *, what: str) -> tuple[int, int]:
 
 def _canonical_json(obj: Mapping[str, Any]) -> str:
     """确定性 JSON：键排序 + 紧凑分隔 + 非 ASCII 原样保留。"""
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _encode_json(obj)
 
 
 # --------------------------------------------------------------------------- #

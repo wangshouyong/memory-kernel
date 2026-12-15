@@ -378,6 +378,18 @@ class DeterminismPurityTest(_Fixture):
             "scenario_context",
             # internal-task：跨请求缓存收敛到显式 EngineCache（纯 stdlib + 包内，无外部依赖）
             "engine_cache",
+            # internal-task：确定性审计抽样决策（coverage 的 sampling_rate/decision_seed/
+            # stratified_bucket）。audit.py 纯 stdlib（hashlib/math/dataclasses/typing），
+            # 无 I/O、无时钟、无网络，且不 import enforce/pipeline/emit（无环）。
+            "audit",
+            # internal-task：未锚定窗口 cap（SPEC §2.3 U2）。unanchored.py 纯 stdlib
+            # （math/dataclasses/typing）+ 包内 anchor_root（同样无 I/O/无时钟），
+            # 且不 import enforce/pipeline/emit（无环）。enforce 只消费它的纯 cap 数据。
+            "unanchored",
+            # internal-task（SPEC §4.3）：联想命名空间 / 经验注册表 / 负证据（纯 dataclass +
+            # canon 摘要 + audit.wilson_ci）。cite_set 需要它来放行 ref:experience 引用；
+            # 纯 stdlib、无 I/O/时钟/网络，且不 import enforce/emit/pipeline（无环）。
+            "associations",
         }
         # v4 新增的包内模块也在扫描范围内：白名单只放宽"包内允许"，
         # 外部依赖仍然被禁止（见 test_no_model_or_network_dependencies_in_source）。

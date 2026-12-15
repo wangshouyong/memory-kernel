@@ -51,6 +51,7 @@ __all__ = [
     "PromptContext",
     "build_prompt_context",
     "detect_superseded_anchors",
+    "superseded_map_for_episode",
 ]
 
 #: 默认删低分尾部比例（校准推荐档，见模块 docstring）。
@@ -110,12 +111,50 @@ def _tokens_of(text: str) -> set[str]:
     return content_tokens(text, zh=True)
 
 
+def superseded_map_for_episode(
+    records: Sequence[AnchorRecord], *, min_shared: int = SUPERSEDED_MIN_SHARED_TOKENS
+) -> dict[str, str]:
+    """**单个 (source_id, episode_id) 内**的更正映射：被更正 anchor -> 更正消息 anchor。
+
+    判据与 `detect_superseded_anchors` **完全相同**（同一套确定性规则，不新增启发式）：
+    同 source+episode、`turn_index` 更后、`speaker=="user"`、`zh_corrected`（更正话术）、
+    与内容词交集 >= `min_shared`（交集在更正消息里移除更正标记词之后计算）。
+    本函数只多做一件事——把"是哪条更正消息"带回给调用方（`detect_superseded_anchors`
+    只返回被更正 id 集合，映射的键集与它的返回值逐条一致）。
+
+    调用方负责只传**同一 episode** 的记录（本函数不再分组）。同一旧记录被多条更正命中时，
+    取 `(turn_index, seq)` **最大**的那条（遍历按升序进行、后者覆盖前者），保证同样的输入
+    永远得到同一个 `corrected_by`（确定性，不做语义推断）。
+    """
+    ordered = sorted(records, key=lambda r: (r.turn_index, r.seq))
+    mapping: dict[str, str] = {}
+    for later in ordered:
+        if (later.speaker or "").lower() != "user":
+            continue
+        if not zh_corrected(later.content):
+            continue
+        later_tokens = _tokens_of(_strip_correction_markers(later.content))
+        if not later_tokens:
+            continue
+        for earlier in ordered:
+            if earlier.turn_index >= later.turn_index:
+                continue
+            shared = _tokens_of(earlier.content) & later_tokens
+            if len(shared) >= min_shared:
+                # 升序遍历 ⇒ 更晚的更正覆盖更早的：corrected_by 指向最新的更正消息。
+                mapping[earlier.id] = later.id
+    return mapping
+
+
 def detect_superseded_anchors(ledger, *, min_shared: int = SUPERSEDED_MIN_SHARED_TOKENS) -> set[str]:
     """记录级 superseded 检测：同一 source/episode 里，后续用户更正消息「说的是同一件事」。
 
     口径对齐 v4.4 `scenario_superseded`：更正消息必须与被评记录共享 >= min_shared 个
     内容词（**在更正消息里移除更正标记词**，避免「不是」凭空凑词），且该记录更早。
     返回被更正记录的 anchor id 集合。确定性、O(n·k)，n 为同位事记录数。
+
+    实现上按 (source_id, episode_id) 分组后逐组调用 `superseded_map_for_episode`
+    （与"只取映射键"等价，判据只有一处，避免两套规则漂移）。
     """
     records = list(ledger.records)
     by_episode: dict[tuple[str, str], list[AnchorRecord]] = defaultdict(list)
@@ -124,22 +163,9 @@ def detect_superseded_anchors(ledger, *, min_shared: int = SUPERSEDED_MIN_SHARED
 
     superseded: set[str] = set()
     for recs in by_episode.values():
-        recs = sorted(recs, key=lambda r: (r.turn_index, r.seq))
-        for later in recs:
-            if (later.speaker or "").lower() != "user":
-                continue
-            if not zh_corrected(later.content):
-                continue
-            later_tokens = _tokens_of(_strip_correction_markers(later.content))
-            if not later_tokens:
-                continue
-            for earlier in recs:
-                if earlier.turn_index >= later.turn_index:
-                    continue
-                shared = _tokens_of(earlier.content) & later_tokens
-                if len(shared) >= min_shared:
-                    superseded.add(earlier.id)
+        superseded.update(superseded_map_for_episode(recs, min_shared=min_shared))
     return superseded
+
 
 
 #: 更正标记：与 zh.zh_corrected 的标记表保持同一批（此处仅用于预算/交集时剔除）。

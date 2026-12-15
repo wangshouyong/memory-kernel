@@ -91,6 +91,11 @@ status ∈ {active, disputed, retracted, superseded, quarantined} / supersedes`
 
 ### 2.3 未锚定窗口（U2：先写后锚）
 
+> **实现状态（公开版口径）**：本节描述的是**设计口径**。当前版本**不提供外锚服务本体、定时对账作业
+> 与可信时间**；"未锚定窗口"的状态机语义（`unanchored` / 对账 / 断裂点隔离 / TTL）属于可延后项，
+> 见 §0 分级表。任何"锚定已上线"的表述都不成立；可表述的是"账本可由第三方离线复核是否被
+> 整体改写"（不证明谁写的、不提供可信时间）。
+
 写入即标 `unanchored` 并进入 pending 对账队列。`unanchored` **可检索、可引用，但 verdict 上限为 `provisional`**，不得升级为 `verified`。
 
 1. 外锚恢复后 **TTL 内**完成对账（建议 24–72h，按业务风险定）。
@@ -455,6 +460,15 @@ emitted_register = min( register(verdict_semantic), register(coverage) )
 | U13 | 归因验证规范 + 第三方验证工具 | **开放（P0，承诺已定）** | 独立成文：字节级规范化、签名域分隔、proof 格式；外部方可执行 | 发布承诺前 |
 | U14 | 删除权与归因元数据冲突 | **开放（P0）** | 元数据最小化 + 伪名化；条款明写"归属可能因删除不可用" | 与 U13 同批 |
 
+> **状态校准（2026-11-16，不改上表历史行）**
+> 1. **U13**：其"**承诺已定**"这一前提已被 **D-PB-1**（选 B：不提供第三方可验证归属承诺）取代，因此
+>    "发布承诺前"的触发条件**不再成立**——即本节不是"待做项"，而是"不再以此为承诺前提"；
+>    只有 A2 触发（SaaS / 多租户 / 要宣称可归因）时才重新需要归因验证规范与第三方验证工具。
+> 2. **U14 仍真未决**：L0 删除边界与归属元数据冲突至今没有取舍（删除权设计后置）。
+> 3. **U6** 已由 §16 D-PB-2 覆盖（五套语料 owner + 预算表已批准），上表"开放"为过期状态。
+> 4. **U7**：本版本只有**本机可审计的写入者槽位**（A1，伪名化 `writer_id`），双签名/外锚/吊销均后置（D-PB-1）。
+> 口径以 `docs/ALGO-CEILING.md` §4 为准。
+
 ---
 
 ## 11. 最小闭环的验收口径（防止误判）
@@ -537,8 +551,8 @@ emitted_register = min( register(verdict_semantic), register(coverage) )
 |---|---|---|
 | 任务 | neg value 语义 | **记"失效结果/被否定后的状态"**（当前状态值）；被否定对象只作 metadata `negated_ref`，不进 `value`。例："不要用苹果" → device 值 = "非苹果/已弃用苹果"，而非 value="苹果"+polarity。`polarity` 字段仍保留。**注意：v0 对象型口径（"记被停对象"）作废**，value contract 升 v1。理由：槽追踪"当前最新状态"，superseded 按 value 变化比对最简单。 |
 | 任务 | slot 接入 enforce | **坚决不接**。真实长尾分布未验证前，slot 永远只是 soft signal / 召回索引；硬判定必须且只能基于 L0 原文逐字比对（公理底线）。 |
-| 任务 | 代理层归属 | 独立顶层包 `production package/`；`memory_kernel` 保持纯净，只做哈希与确定性执法；Proxy/网络/SSE/API 拦截全部在包内。 |
-| 任务 | 生命周期（PII/TTL/加密/forget） | 最高优先级（**限 production package 层**）：`forget()` 触达 L0 时必须外键级联删除/失效对应槽位；slot store 加密级别与 L0 对齐；PII 槽默认 TTL + 加密。 |
+| 任务 | 代理层归属 | 独立顶层包 `planz_slotstore/`；`memory_kernel` 保持纯净，只做哈希与确定性执法；Proxy/网络/SSE/API 拦截全部在包内。 |
+| 任务 | 生命周期（PII/TTL/加密/forget） | 最高优先级（**限 planz_slotstore 层**）：`forget()` 触达 L0 时必须外键级联删除/失效对应槽位；slot store 加密级别与 L0 对齐；PII 槽默认 TTL + 加密。 |
 | 任务 | 真实语料验收 | 脱敏/授权双轨：先用 NER 规则脱敏真实语料 → 再跑端到端；重点看真实对话本体分布是否触发新长尾（如全是"心情/状态"而非"工具/密码"）。脱敏产物不得离开私有环境；真实语料结论不得外推未授权场景。 |
 
 **代理层 v0 契约（随 任务 固定）**：OpenAI 兼容 `POST /v1/chat/completions`（含 `stream:true`）；SSE 增量**逐块透传**；按写成功计数定 `is_complete`（C6），`delivered_sha256` = 拼接后原始字节哈希；assistant L0 原样入账；抽取任务异步入队（不阻塞响应）；槽事件 append-only；离线测试用假上游，core 不 import 代理/网络模块。

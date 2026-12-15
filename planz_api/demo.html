@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plan Z 记忆产品面 · demo</title>
+<style>
+  :root { --fg:#1f2328; --muted:#57606a; --line:#d0d7de; --bg:#f6f8fa;
+          --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --info:#0969da; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+         color:var(--fg); background:#fff; }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); background:var(--bg);
+           display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  header h1 { margin:0; font-size:18px; }
+  header span.note { color:var(--muted); font-size:13px; }
+  main { max-width:1080px; margin:0 auto; padding:20px 24px 60px; }
+  section { border:1px solid var(--line); border-radius:8px; padding:16px; margin:0 0 16px; }
+  h2 { margin:0 0 10px; font-size:15px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:6px 0 4px; }
+  input[type=text], textarea { width:100%; padding:8px 10px; border:1px solid var(--line);
+      border-radius:6px; font:inherit; background:#fff; }
+  textarea { min-height:120px; font-family:ui-monospace,Consolas,monospace; font-size:13px; }
+  button { padding:7px 14px; border:1px solid var(--line); border-radius:6px;
+      background:var(--bg); cursor:pointer; font:inherit; }
+  button.primary { background:var(--info); border-color:var(--info); color:#fff; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .card { border:1px solid var(--line); border-radius:6px; padding:10px 12px; margin:10px 0; }
+  .card .quote { margin:6px 0; white-space:pre-wrap; }
+  .card .meta { color:var(--muted); font-size:12px; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px;
+      border:1px solid currentColor; margin-right:6px; }
+  .badge.current { color:var(--ok); }
+  .badge.incomplete { color:var(--bad); }
+  .badge.completeness_unknown { color:var(--warn); }
+  .badge.verified, .badge.gated { color:var(--ok); }
+  .badge.degraded, .badge.blocked { color:var(--warn); }
+  .badge.rejected { color:var(--bad); }
+  .badge.uncited, .badge.speculation { color:var(--muted); }
+  pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px;
+        overflow:auto; font-size:12px; max-height:260px; }
+  .muted { color:var(--muted); font-size:13px; }
+  #error { color:var(--bad); font-size:13px; white-space:pre-wrap; }
+  footer { color:var(--muted); font-size:12px; padding:0 24px 30px; max-width:1080px;
+           margin:0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Plan Z 记忆产品面 · demo</h1>
+  <span class="note">证据 → 门控 → 用户可见状态（verified / degraded / 未验证 / 遗忘）。无鉴权（内网）。</span>
+</header>
+<main>
+  <div id="error"></div>
+
+  <section>
+    <h2>① 记忆检索 <code>POST /v1/memory/search</code></h2>
+    <label for="query">查询（demo 为词面重合基线，不是语义检索）</label>
+    <input id="query" type="text" value="蓝色雨伞" autocomplete="off">
+    <label for="topk">返回条数</label>
+    <input id="topk" type="text" value="5" style="width:80px">
+    <div class="row"><button class="primary" id="btn-search">检索证据</button></div>
+    <div id="search-meta" class="muted"></div>
+    <div id="search-results"></div>
+  </section>
+
+  <section>
+    <h2>② 门控回答 <code>POST /v1/memory/answer</code></h2>
+    <label for="segments">segments（JSON 数组；claim 带 cites.anchor/quote，narrative 原样保留）</label>
+    <textarea id="segments">[{"type":"claim","text":"（把这段换成被引原文/转述）","cites":[{"anchor":"a_000000","quote":"（原文逐字片段）"}]}]</textarea>
+    <label for="preset">策略</label>
+    <input id="preset" type="text" value="v4" style="width:120px">
+    <div class="row"><button class="primary" id="btn-answer">过门控</button></div>
+    <div id="answer-state" class="muted"></div>
+    <div id="answer-text" class="card" style="display:none"></div>
+    <div id="answer-audit"></div>
+  </section>
+
+  <section>
+    <h2>③ 遗忘 <code>POST /v1/memory/forget</code></h2>
+    <p class="muted">访问层遗忘：检索排除 + 回答拒绝 + 槽级联销毁（crypto-shred）；L0 账本只追加，<b>物理删除未实现</b>。</p>
+    <label for="l0">l0_id</label>
+    <input id="l0" type="text" value="a_000000">
+    <label for="emitted">emitted_at（调用方时钟，ISO-8601 / yyyyMMddHHMM）</label>
+    <input id="emitted" type="text" value="2026-11-14T02:00:00+08:00">
+    <div class="row"><button id="btn-forget">遗忘并级联</button></div>
+    <pre id="forget-result" style="display:none"></pre>
+  </section>
+
+  <section>
+    <h2>④ 状态 / 覆盖率 <code>GET /v1/memory/state</code></h2>
+    <div class="row"><button id="btn-state">读取状态</button></div>
+    <pre id="state-result" style="display:none"></pre>
+  </section>
+</main>
+<footer>
+  demo 契约见 <code>/openapi.json</code> 与 <code>docs/PRODUCT-SURFACE.md</code>。
+  限制：默认无鉴权、单租户、无前端框架；检索为 demo 词面基线；槽未接入 enforce 硬判定（D-PZ-12）。
+</footer>
+<script>
+(function () {
+  "use strict";
+  var err = document.getElementById("error");
+
+  function showError(msg) { err.textContent = msg ? "错误：" + msg : ""; }
+  function clearError() { err.textContent = ""; }
+
+  function api(method, path, body) {
+    var opts = { method: method, headers: { "Accept": "application/json" } };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json; charset=utf-8";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (resp) {
+      return resp.text().then(function (text) {
+        var payload;
+        try { payload = text ? JSON.parse(text) : {}; }
+        catch (e) { throw new Error("响应不是 JSON: " + text.slice(0, 200)); }
+        if (!resp.ok) {
+          var e = (payload && payload.error) || {};
+          throw new Error((e.type || resp.status) + (e.message ? "：" + e.message : ""));
+        }
+        return payload;
+      });
+    });
+  }
+
+  function badge(state) {
+    return '<span class="badge ' + state + '">' + state + "</span>";
+  }
+
+  function renderSearch(data) {
+    var box = document.getElementById("search-results");
+    document.getElementById("search-meta").textContent =
+      "searcher=" + data.searcher + " · top_k=" + data.top_k +
+      " · 已排除遗忘证据=" + data.excluded_forgotten + (data.note ? " · " + data.note : "");
+    if (!data.results.length) {
+      box.innerHTML = '<p class="muted">没有命中证据（检索基线为词面重合，不是语义检索）。</p>';
+      return;
+    }
+    box.innerHTML = data.results.map(function (r) {
+      return '<div class="card">' +
+        '<div>' + badge(r.state) + badge("verified") + '</div>' +
+        '<div class="quote">' + escapeHtml(r.quote) + '</div>' +
+        '<div class="meta">anchor=' + r.anchor + " · source=" + r.source_id +
+        " · speaker=" + (r.speaker || "-") + " · score=" + r.score +
+        " · content_hash=" + r.content_hash.slice(0, 12) + "…</div>" +
+        "</div>";
+    }).join("");
+  }
+
+  function renderAnswer(data) {
+    document.getElementById("answer-state").textContent =
+      "state=" + data.state + " · policy=" + data.policy +
+      " · claim_mode=" + data.claim_mode +
+      " · summary=" + JSON.stringify(data.summary);
+    var textBox = document.getElementById("answer-text");
+    textBox.style.display = "block";
+    textBox.innerHTML = '<div>' + badge(data.state) +
+      (data.blocked ? badge("blocked") : "") + '</div><div class="quote">' +
+      escapeHtml(data.text) + "</div>";
+    document.getElementById("answer-audit").innerHTML =
+      "<pre>" + escapeHtml(JSON.stringify(data.audit, null, 2)) + "</pre>";
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  document.getElementById("btn-search").onclick = function () {
+    clearError();
+    var topk = parseInt(document.getElementById("topk").value, 10);
+    api("POST", "/v1/memory/search",
+        { query: document.getElementById("query").value,
+          top_k: isNaN(topk) ? undefined : topk })
+      .then(renderSearch).catch(function (e) { showError(e.message); });
+  };
+
+  document.getElementById("btn-answer").onclick = function () {
+    clearError();
+    var segments;
+    try { segments = JSON.parse(document.getElementById("segments").value); }
+    catch (e) { showError("segments 不是合法 JSON：" + e.message); return; }
+    var preset = document.getElementById("preset").value.trim();
+    api("POST", "/v1/memory/answer", { segments: segments, policy: preset || undefined })
+      .then(renderAnswer).catch(function (e) { showError(e.message); });
+  };
+
+  document.getElementById("btn-forget").onclick = function () {
+    clearError();
+    api("POST", "/v1/memory/forget", {
+      l0_id: document.getElementById("l0").value,
+      emitted_at: document.getElementById("emitted").value
+    }).then(function (data) {
+      var pre = document.getElementById("forget-result");
+      pre.style.display = "block";
+      pre.textContent = JSON.stringify(data, null, 2);
+    }).catch(function (e) { showError(e.message); });
+  };
+
+  document.getElementById("btn-state").onclick = function () {
+    clearError();
+    api("GET", "/v1/memory/state").then(function (data) {
+      var pre = document.getElementById("state-result");
+      pre.style.display = "block";
+      pre.textContent = JSON.stringify(data, null, 2);
+    }).catch(function (e) { showError(e.message); });
+  };
+})();
+</script>
+</body>
+</html>

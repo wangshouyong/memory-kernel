@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-15",
+  "protocol": "LoCoMo English, all gold sentences, six centers with neighbor expansion, up to 24 sentences",
+  "columns": ["questions", "baseline_hits", "candidate_hits", "gained", "lost", "net_hits_by_dialogue"],
+  "questions_by_dialogue": [196,104,193,260,242,158,188,239,192,201],
+  "residual_terms": [1973,1172,1237,142,77,[12,-3,6,17,5,2,4,7,10,5]],
+  "bootstrap": {"seed":20261215,"draws":10000,"percentiles":[2.5,97.5],"percentage_points":[1.896,4.584]},
+  "transfer_columns": ["questions", "baseline_hits", "candidate_hits"],
+  "zh_visible_at_12": [[151,136,136],[40,34,32]],
+  "zh_density_forward": [[151,136,4],[40,34,0]],
+  "zh_density_reverse": [[151,12,129],[40,5,26]]
+}

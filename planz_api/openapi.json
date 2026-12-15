@@ -1,0 +1,415 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Plan Z Memory API",
+    "version": "0.1.0",
+    "description": "产品面最小契约（internal-task）：证据检索 / 门控回答 / forget 级联 / 槽状态。默认内网无鉴权；配置 PLANZ_API_TOKEN 后 /v1/* 需要 Bearer token。回答必须经过 memory_kernel.emit_answer 门控（A/B/C/D），不返回未门控文本；硬失败默认先走修复链（重生成→收窄→重执法，SPEC §3.4，可用 PLANZ_API_REPAIR_ENABLED=0 关闭）。"
+  },
+  "servers": [{ "url": "http://127.0.0.1:3460" }],
+  "components": {
+    "securitySchemes": {
+      "bearerToken": { "type": "http", "scheme": "bearer" }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": { "type": "string", "example": "invalid_query" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "Citation": {
+        "type": "object",
+        "required": ["anchor", "quote"],
+        "properties": {
+          "anchor": { "type": "string", "example": "a_000000" },
+          "quote": { "type": "string", "description": "逐字引用片段（必须能在 anchor 记录内容中找到）" },
+          "offset": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "Segment": {
+        "type": "object",
+        "required": ["type", "text"],
+        "properties": {
+          "type": { "type": "string", "enum": ["claim", "narrative"] },
+          "text": { "type": "string" },
+          "cites": { "type": "array", "items": { "$ref": "#/components/schemas/Citation" } },
+          "asserted_speaker": { "type": "string" },
+          "skeleton_depth": {
+            "type": "integer", "minimum": 1,
+            "description": "调用方声明的骨架深度（U10 组合断言语域上限，待裁决、默认关闭）；未声明且 U10 开启时 fail-closed 压制"
+          }
+        }
+      },
+      "RetrievalTrace": {
+        "type": "object",
+        "description": "internal-task 请求层最小检索轨迹（§9.3）。只在 PLANZ_API_NEGATIVE_EVIDENCE_ENABLED=1 时可接受；开关关闭时携带本字段 → 400 negative_evidence_disabled（fail-closed）。校验失败 → 400 invalid_retrieval_trace，消息只点字段名。本次回答没有 memory_gap 时本字段只是未使用（不报错）。",
+        "required": ["query", "candidate_count", "candidate_digest"],
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string", "minLength": 1, "maxLength": 1024,
+            "description": "产生这次空检索的查询原文；只以摘要（query_digest）进 audit，不回显原文"
+          },
+          "candidate_count": {
+            "type": "integer", "minimum": 0,
+            "description": "候选条数（必填，非 null）；与 candidate_digest 必须同时给（核心 NegativeEvidence 两个字段都必填，且缺任一无法从另一个推断）"
+          },
+          "candidate_digest": {
+            "type": "string", "pattern": "^[0-9a-f]{64}$",
+            "description": "候选集摘要（必填，非 null；64 位小写 hex，canon.digest 口径）；只认小写，不做大小写归一"
+          },
+          "empty_reason": {
+            "type": "string", "minLength": 1, "maxLength": 128, "nullable": true,
+            "description": "为空原因；null → audit 里写显式哨兵 \"unspecified\""
+          },
+          "retrieval_version": {
+            "type": "string", "minLength": 1, "maxLength": 64, "nullable": true,
+            "description": "检索版本标识；null → audit 里写显式哨兵 \"unspecified\""
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "properties": {
+          "anchor": { "type": "string" },
+          "quote": { "type": "string" },
+          "content": { "type": "string" },
+          "content_hash": { "type": "string" },
+          "source_id": { "type": "string" },
+          "episode_id": { "type": "string" },
+          "turn_index": { "type": "integer" },
+          "speaker": { "type": "string", "nullable": true },
+          "modality": { "type": "string" },
+          "is_complete": { "type": "boolean", "nullable": true },
+          "finish_reason": { "type": "string", "nullable": true },
+          "score": { "type": "number" },
+          "state": {
+            "type": "string",
+            "enum": ["current", "incomplete", "completeness_unknown"],
+            "description": "记录级完整性状态；不冒充语义状态"
+          },
+          "superseded_hint": {
+            "type": "object",
+            "description": "可选键；仅 PLANZ_SUPERSEDE_HINT=1 且该记录被同一 source/episode 内后来的用户更正消息命中时出现（判据复用 detect_superseded_anchors）。这只是「可能已被更正」的提示，不构成时效保证；state 字段与 answer_cited 的核验语义不变。",
+            "properties": {
+              "corrected_by": {
+                "type": "string",
+                "description": "那条更正消息的 anchor id（可再去检索/核验原文）"
+              },
+              "reason": {
+                "type": "string",
+                "enum": ["later_user_correction"],
+                "description": "固定短标签；不是语义判定"
+              }
+            }
+          },
+          "forgotten": { "type": "boolean" }
+        }
+      },
+      "AuditSummary": {
+        "type": "object",
+        "properties": {
+          "verified": { "type": "integer" },
+          "degraded": { "type": "integer" },
+          "rejected": { "type": "integer" },
+          "uncited": { "type": "integer" },
+          "speculation": { "type": "integer" },
+          "blocked": { "type": "integer" }
+        }
+      },
+      "RepairAudit": {
+        "type": "object",
+        "description": "SPEC §3.4 修复链审计（重生成→收窄→重执法）。enabled 默认 true；关闭后与 emit_answer 直调逐字节一致。",
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "policy_version": { "type": "string", "example": "repair-v1" },
+          "state": {
+            "type": "string",
+            "enum": ["disabled", "not_run", "not_needed", "ineligible",
+                     "complete", "partial", "exhausted", "error"]
+          },
+          "reason": { "type": "string", "example": "no_rejected_claim" },
+          "repair_attempts": {
+            "type": "integer", "nullable": true,
+            "description": "实际模型调用次数（缓存命中不计）；未尝试 = null，不是 0"
+          },
+          "tokens_spent": {
+            "type": "integer", "nullable": true,
+            "description": "Σ usage；缺 usage 的响应被拒（usage_missing），不伪造 tokens"
+          },
+          "generator": {
+            "type": "object",
+            "properties": {
+              "injected": { "type": "boolean" },
+              "model": { "type": "string", "nullable": true }
+            }
+          },
+          "budget": { "type": "object", "additionalProperties": true },
+          "rejected_count": {
+            "type": "integer", "nullable": true,
+            "description": "首轮 state=rejected 的 claim 数（含因预算未修复的）"
+          },
+          "truncated_targets": {
+            "type": "integer",
+            "description": ">0 = 有 rejected claim 因 max_claims 预算未被尝试修复（可见，不静默）"
+          },
+          "claims": {
+            "type": "array",
+            "description": "逐 claim 审计：initial/attempts[]/terminal/regenerated/narrowed_from",
+            "items": { "type": "object", "additionalProperties": true }
+          },
+          "document": { "type": "object", "additionalProperties": true }
+        }
+      },
+      "StateResponse": {
+        "type": "object",
+        "properties": {
+          "contract_version": { "type": "string" },
+          "l0": {
+            "type": "object",
+            "properties": {
+              "records": { "type": "integer" },
+              "forgotten": { "type": "integer" },
+              "sources": { "type": "integer" }
+            }
+          },
+          "slots": {
+            "type": "object",
+            "properties": {
+              "configured": { "type": "boolean" },
+              "total": { "type": "integer" },
+              "verified": { "type": "integer" },
+              "proposed": { "type": "integer" },
+              "rejected": { "type": "integer" },
+              "invalidated": { "type": "integer" },
+              "unknown": { "type": "integer" },
+              "forgotten_l0": { "type": "integer" },
+              "coverage": {
+                "type": "object",
+                "properties": {
+                  "metric": { "type": "string", "example": "verified_slots / total_slots" },
+                  "verified_ratio": { "type": "number", "nullable": true }
+                }
+              },
+              "error": { "type": "string", "nullable": true }
+            }
+          },
+          "forgotten_ids": { "type": "array", "items": { "type": "string" } },
+          "engine_cache": { "type": "object", "nullable": true },
+          "policy_default": { "type": "string" },
+          "repair": {
+            "type": "object",
+            "description": "修复链生效配置（SPEC §3.4）",
+            "properties": {
+              "enabled": { "type": "boolean" },
+              "policy_version": { "type": "string" },
+              "generator_injected": { "type": "boolean" },
+              "config_env": { "type": "string", "example": "PLANZ_API_REPAIR_ENABLED" },
+              "config_value": { "type": "boolean" },
+              "budget": { "type": "object", "additionalProperties": true }
+            }
+          },
+          "notes": { "type": "array", "items": { "type": "string" } },
+          "config": {
+            "type": "object",
+            "description": "§9.4：能力生效值（既有键一个不动；本块只增不改）",
+            "properties": {
+              "resolver": {
+                "type": "object",
+                "description": "internal-task：未知锚点解析模式",
+                "properties": {
+                  "mode": { "type": "string", "enum": ["degrade", "strict"], "example": "degrade" },
+                  "config_env": { "type": "string", "example": "PLANZ_API_RESOLVER_MISSING" },
+                  "config_value": { "type": "string" },
+                  "allowed": { "type": "array", "items": { "type": "string" } },
+                  "on_missing_anchor": {
+                    "type": "string",
+                    "enum": ["degrade_evidence_missing", "record_verification_error"]
+                  }
+                }
+              },
+              "negative_evidence": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "type": "boolean" },
+                  "config_env": { "type": "string", "example": "PLANZ_API_NEGATIVE_EVIDENCE_ENABLED" },
+                  "request_contract": { "type": "string", "example": "v1" },
+                  "request_field": { "type": "string", "example": "retrieval_trace" },
+                  "request_fields": { "type": "array", "items": { "type": "string" } },
+                  "gap_evidence_degrade_reasons": { "type": "array", "items": { "type": "string" } },
+                  "gap_evidence_rejected_causes": { "type": "array", "items": { "type": "string" } }
+                }
+              },
+              "sampling": { "type": "object", "additionalProperties": true },
+              "snapshot": { "type": "object", "additionalProperties": true },
+              "anchor_state": { "type": "object", "additionalProperties": true },
+              "experience_registry": { "type": "object", "additionalProperties": true },
+              "combined_assertion": { "type": "object", "additionalProperties": true }
+            }
+          }
+        }
+      }
+    }
+  },
+  "security": [],
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "健康检查",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": {
+                "status": { "type": "string" },
+                "service": { "type": "string" },
+                "contract_version": { "type": "string" }
+              }
+            } } }
+          }
+        }
+      }
+    },
+    "/v1/memory/search": {
+      "post": {
+        "summary": "证据检索（返回证据 + 引用 + 状态；已遗忘证据被排除）",
+        "security": [{ "bearerToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+              "query": { "type": "string" },
+              "top_k": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 }
+            }
+          } } }
+        },
+        "responses": {
+          "200": {
+            "description": "检索结果",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": {
+                "contract_version": { "type": "string" },
+                "query": { "type": "string" },
+                "top_k": { "type": "integer" },
+                "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchResult" } },
+                "excluded_forgotten": { "type": "integer" },
+                "searcher": { "type": "string" },
+                "note": { "type": "string" }
+              }
+            } } }
+          },
+          "400": { "description": "invalid_query / invalid_top_k", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/v1/memory/answer": {
+      "post": {
+        "summary": "门控回答：emit_answer A/B/C/D 重写 + audit + 修复链审计（无未门控文本透传）",
+        "security": [{ "bearerToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["segments"],
+            "properties": {
+              "segments": { "type": "array", "items": { "$ref": "#/components/schemas/Segment" } },
+              "context": {
+                "type": "object",
+                "description": "ScenarioContext 字段（context_session_id/context_time/asserted_scope/record_times/claim_mode）；未知键 400",
+                "additionalProperties": true
+              },
+              "policy": { "type": "string", "enum": ["default", "v2", "v3", "v3_c3", "v4"] },
+              "claim_mode": { "type": "string", "enum": ["unspecified", "current_basis", "historical_recall"] },
+              "retrieval_trace": { "$ref": "#/components/schemas/RetrievalTrace" }
+            }
+          } } }
+        },
+        "responses": {
+          "200": {
+            "description": "门控结果；state=blocked 表示引用了已遗忘证据（产品层拒绝，repair.state=not_run）；否则 repair 给出本次修复链审计",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": {
+                "contract_version": { "type": "string" },
+                "state": { "type": "string", "enum": ["gated", "blocked"] },
+                "blocked": { "type": "boolean" },
+                "text": { "type": "string" },
+                "audit": { "type": "array", "items": { "type": "object" } },
+                "summary": { "$ref": "#/components/schemas/AuditSummary" },
+                "policy": { "type": "string" },
+                "claim_mode": { "type": "string" },
+                "repair": { "$ref": "#/components/schemas/RepairAudit" }
+              }
+            } } }
+          },
+          "400": { "description": "invalid_segments / invalid_context / invalid_policy / invalid_retrieval_trace（字段非法：空 query、缺候选数或候选摘要、摘要非 64 位小写 hex、未知字段、超长）/ negative_evidence_disabled（带 retrieval_trace 但 PLANZ_API_NEGATIVE_EVIDENCE_ENABLED 未开，fail-closed）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/v1/memory/forget": {
+      "post": {
+        "summary": "forget 级联：L0 访问层遗忘 + 槽 invalidated/crypto-shred（L0 物理删除未实现）",
+        "security": [{ "bearerToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["l0_id", "emitted_at"],
+            "properties": {
+              "l0_id": { "type": "string" },
+              "emitted_at": { "type": "string", "description": "调用方时钟（ISO-8601 / yyyyMMddHHMM）；core/API 不读时钟" },
+              "reason": { "type": "string", "default": "user_request" }
+            }
+          } } }
+        },
+        "responses": {
+          "200": {
+            "description": "遗忘回执（只含 id/计数/时点，零内容）",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "properties": {
+                "contract_version": { "type": "string" },
+                "l0_id": { "type": "string" },
+                "forgotten": { "type": "boolean" },
+                "already_forgotten": { "type": "boolean" },
+                "emitted_at": { "type": "string" },
+                "reason": { "type": "string" },
+                "slots": { "type": "object", "additionalProperties": true },
+                "l0": { "type": "object", "additionalProperties": true },
+                "receipt": { "type": "object", "additionalProperties": true }
+              }
+            } } }
+          },
+          "400": { "description": "invalid_l0_id / invalid_emitted_at", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "401": { "description": "unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "404": { "description": "l0_not_found", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "409": { "description": "l0_invalid（记录不可验证）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    },
+    "/v1/memory/state": {
+      "get": {
+        "summary": "槽状态 / 覆盖率 / 遗忘计数",
+        "security": [{ "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "状态", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StateResponse" } } } },
+          "401": { "description": "unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+        }
+      }
+    }
+  }
+}

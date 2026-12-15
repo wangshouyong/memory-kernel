@@ -148,7 +148,11 @@ def check_citation_set(ledger, claim, *, zh: bool = False,
 记录说同一件事）也会被判冗余** —— 这是本规则明确定义的"过度引用"，报告按此口径读。
 仍然是词面检查：共享词但事实不同的无关引用抓不到（假阴性方向）。
 
-## 5. 场景谓词：新文件 `memory_kernel/scenario.py`
+## 5. 场景谓词：新文件 `memory_kernel/scenario.py`（契约版本 **v1.1**）
+
+> **契约版本 v1.1（取舍 任务）**：本节谓词由 **4 条扩到 5 条**，新增 `scenario_evidence_incomplete`
+> （被引 assistant 记录的完整性）。`check_scenario()` 固定返回 **5** 条，前 4 条语义一字未改
+> （默认路径逐字节不变）。实现见 `memory_kernel/scenario.py`（`SCENARIO_PREDICATES` 锁定 5 条顺序）。
 
 ```python
 @dataclass(frozen=True)
@@ -164,14 +168,23 @@ def check_scenario(ledger, claim, ctx: ScenarioContext, *,
                    policy: SkeletonPolicy) -> list[PredicateResult]
 ```
 
-| 谓词 | 条件（全部确定性） | 严重度 |
-|---|---|---|
-| `scenario_timeline` | `ctx.context_time` 有值且被引记录 `record_times[anchor] > context_time`（后事作前证） | hard |
-| `scenario_cross_session` | claim.text 含指代（`zh_anaphor`）且 `rec.source_id != ctx.context_session_id` | soft |
-| `scenario_speaker_scope` | `ctx.asserted_scope == "user_fact"` 且 `rec.speaker == "assistant"` 且 `zh_hedge(rec.content)` | hard |
-| `scenario_superseded` | 同 `source_id`+`episode_id` 中存在 `turn_index > rec.turn_index` 的更正消息，且**满足同一事实判据**（见 5.1） | soft（v4.6 起） |
+| # | 谓词 | 条件（全部确定性） | 严重度 |
+|---|---|---|---|
+| 1 | `scenario_timeline` | `ctx.context_time` 有值且被引记录 `record_times[anchor] > context_time`（后事作前证） | hard |
+| 2 | `scenario_cross_session` | claim.text 含指代（`zh_anaphor`）且 `rec.source_id != ctx.context_session_id` | soft |
+| 3 | `scenario_speaker_scope` | `ctx.asserted_scope == "user_fact"` 且 `rec.speaker == "assistant"` 且 `zh_hedge(rec.content)` | hard |
+| 4 | `scenario_superseded` | 同 `source_id`+`episode_id` 中存在 `turn_index > rec.turn_index` 的更正消息，且**满足同一事实判据**（见 5.1） | soft（v4.6 起） |
+| 5 | `scenario_evidence_incomplete`（**v1.1 新增**） | 被引 assistant 记录 `is_complete is False`（残缺/截断回答不得作证据） | hard |
 
-全部谓词在条件不满足时返回 `passed=True`；`ctx` 为 None 或 `policy.scenario=False` 时不执行。
+全部谓词在条件不满足时返回 `passed=True`；`ctx` 为 None 或 `policy.scenario=False` 时整组不执行（含第 5 条）。
+
+**第 5 条语义（必须一起读）**：`is_complete is False` → **hard fail**（流式取消/断连/写失败导致的半截回答
+不得作证据）；`is_complete is None`（旧记录，无完整性证据）→ **pass + audit `completeness_unknown`**
+（不追溯判死旧账本，但"不可判"≠"已证明完整"，报告层必须读 `detail`）；`is_complete is True` 或非
+assistant 记录 → pass。只看账本元数据，无 I/O、无时钟；`ctx` 不参与判定；hard 失败沿用既有
+`rejected_cause="scenario"`（不新增 cause 条目）。它与 `scenario_speaker_scope` 语义不同、不合并：
+后者判"把助手推测当用户事实"，本条判"回答本身没写完"。
+
 
 ### 5.1 v4.4 修订：superseded 的「同一事实」判据（设计取舍）
 
@@ -252,7 +265,8 @@ degraded + `degrade_reason="scenario_superseded"`，由 `emit.py` 渲染为「�
    - **回归**：`content_tokens(text, zh=False)` 与改动前实现逐 token 相等（用 git show HEAD:memory_kernel/skeleton.py 的等价性断言或固定样例）。
 2. `tests/test_cite_scenario.py`：
    - 过度引用：A 相关 + C 无关 → `degraded` 且 `over_citation` 在 failed；A+B 都相关 → `verified`；
-   - 4 个场景谓词各 1 正 1 反；`context=None` 时结果与 v3 逐字节一致；
+   - 5 个场景谓词各 1 正 1 反（v1.1：第 5 条另有 `None → pass + detail=completeness_unknown` 断言）；
+     固定返回 5 条且顺序 = `SCENARIO_PREDICATES`；`context=None` 时结果与 v3 逐字节一致；
    - 默认策略（`SkeletonPolicy()`）在所有新用例上行为与改动前一致。
 3. `python -m unittest discover -s tests` 全绿（既有 + 新增）。
 4. `python `实现脚本` 退出码 0。

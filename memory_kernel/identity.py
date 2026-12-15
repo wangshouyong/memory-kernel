@@ -114,6 +114,12 @@ class AuditEvent:
 def allows(principal: Principal, scope: Scope, action: str) -> bool:
     """纯函数 ACL：fail-closed。
 
+    **A2 预留接口（internal-task）**：本函数服务于"写入路径 = 归属准入"（SPEC §2.4.1），而归属准入的
+    生产接入依赖 A2（双签名/密钥注册表/吊销），已按 **D-PB-1 后置**。单租户（`tenant_id="local"`）
+    下 core 的写入路径**不调用**本函数（`enforce` 的纯度白名单也不允许 import identity）；调用方在
+    `planz_*` 层接线之前，**不得把"写入准入已启用"作为对外表述**。
+
+
     规则（A1 槽位语义，可扩展）：
     1. 租户不同 → 一律拒绝（多租户隔离的硬边界）；
     2. `tenant` 可见性 → 同租户内 read 允许，write 仍限 owner/acl；

@@ -58,6 +58,7 @@ v1.1（Plan Z C2）新增第 5 个谓词 `scenario_evidence_incomplete`：只看
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Mapping, Optional
 
 from .obligations import PredicateResult
@@ -346,14 +347,22 @@ def _superseded(ledger, claim, ctx: ScenarioContext, policy: SkeletonPolicy) -> 
         if not (claim_tokens & rec_tokens):
             continue
         for cand in records:
-            if cand.source_id != rec.source_id or cand.episode_id != rec.episode_id:
-                continue
-            if cand.turn_index <= rec.turn_index:
+            if cand.source_id != rec.source_id:
                 continue
             if cand.speaker != "user":
                 continue
             if not zh_corrected(cand.content):
                 continue
+            # 顺序：同会话按 turn_index；跨会话按 occurred_at（internal-task 新增，缺时间则不判）
+            if cand.episode_id == rec.episode_id:
+                if cand.turn_index <= rec.turn_index:
+                    continue
+                order_detail = f"turn_index {cand.turn_index} > {rec.turn_index}"
+            else:
+                if _later_by_occurred_at(cand, rec) is not True:
+                    continue
+                order_detail = (f"occurred_at {cand.occurred_at} > {rec.occurred_at}"
+                                if getattr(rec, "occurred_at", None) else "occurred_at")
             cand_tokens = tokens_of(cand)
             # claim_link：更正消息与断言有内容词交集（更正的是这条断言说的事）
             if not (claim_tokens & cand_tokens):
@@ -366,9 +375,34 @@ def _superseded(ledger, claim, ctx: ScenarioContext, policy: SkeletonPolicy) -> 
                 False,
                 "soft",
                 f"cited record {rec.id!r} superseded by user correction "
-                f"{cand.id!r} (turn_index {cand.turn_index} > {rec.turn_index})",
+                f"{cand.id!r} ({order_detail})",
             )
     return PredicateResult(name, True, "soft")
+
+
+def _later_by_occurred_at(cand, rec) -> Optional[bool]:
+    """跨会话顺序：只在两侧都有合法 `occurred_at` 时判；缺时间/不可解析 → None（不判）。"""
+    a = getattr(cand, "occurred_at", None)
+    b = getattr(rec, "occurred_at", None)
+    if not a or not b:
+        return None
+    try:
+        ta = _parse_occurred_at(a)
+        tb = _parse_occurred_at(b)
+    except ValueError:
+        return None
+    return ta > tb
+
+
+def _parse_occurred_at(text: str):
+    """ISO-8601（允许 `Z`）；无时区按 UTC。非法 → ValueError。"""
+    raw = str(text).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _evidence_incomplete(ledger, claim, ctx: ScenarioContext) -> PredicateResult:

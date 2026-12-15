@@ -30,10 +30,18 @@
 新代码（`AnswerPipeline` / `enforce(cache=...)`）应显式注入自己的 `EngineCache`。
 
 确定性/隔离：只 import stdlib + 包内模块；无 I/O、无网络、无时钟；`IDFModel` 不可变。
+
+性能启发式：缓存衰减（SPEC §6，internal-task）
+────────────────────────────────────────────
+本模块末尾追加两个**纯函数** `decayed_weight()` / `stale_after()`，给上层做"缓存值还能不能拿来省时间"
+的启发式判断。它们**不承担记忆语义**：不改变任何判定、不改任何谓词结果/账本/审计字段、不参与
+重要性/新鲜度/遗忘决策；`EngineCache` 自身的行为、字段、计数器、默认单例**逐字节不变**
+（新函数不读也不写 `EngineCache` 的任何状态，契约见 `docs/SCHEMA-LIBRARY.md` §11）。
 """
 
 from __future__ import annotations
 
+import math
 import threading
 import weakref
 from dataclasses import dataclass
@@ -45,9 +53,11 @@ __all__ = [
     "CacheStats",
     "EngineCache",
     "clear_default_cache",
+    "decayed_weight",
     "default_engine_cache",
     "reset_default_engine_cache",
     "set_default_engine_cache",
+    "stale_after",
 ]
 
 
@@ -241,3 +251,69 @@ def reset_default_engine_cache() -> None:
 def clear_default_cache() -> None:
     """清空进程级默认缓存的派生数据（等价 `default_engine_cache().clear()`）。"""
     default_engine_cache().clear()
+
+
+# --------------------------------------------------------------------------- #
+# 缓存衰减（性能启发式；SPEC §6「缓存衰减（不承担记忆语义）」· internal-task）
+# --------------------------------------------------------------------------- #
+# 这两条**不参与任何判定**：它们只回答"这个缓存值还能不能拿来省时间"。
+# 记忆语义（重要性/新鲜度/遗忘）在账本与策略层，本层既看不到也改不到；因此**不得**把衰减结果
+# 写进任何判定输入、审计字段或引用权重。默认零变化：既有 `EngineCache` 一行未改。
+def decayed_weight(base_weight: float, age_steps: int, *, half_life_steps: float) -> float:
+    """指数衰减：`base_weight * 0.5 ** (age_steps / half_life_steps)`。
+
+    纯函数：无 I/O、无时钟（`age_steps` 由调用方按自己的步进口径给）、无随机；同输入 → 同输出。
+    `age_steps=0` → 原值；`age_steps=half_life_steps` → 原值的一半；随 `age_steps` 单调不增。
+
+    **缓存衰减不承担记忆语义、不改变任何判定**：调用方只能拿它做缓存命中/复用的时间折扣，
+    不得把它当成记忆权重、置信度或遗忘策略。
+
+    参数校验（不做静默夹取/截断）：
+    * `base_weight`：有限数值、`>= 0`（负数抛 `ValueError`；`0` 衰减仍是 `0`，不产生 NaN）；
+    * `age_steps`：非负 `int`（bool 拒绝）；
+    * `half_life_steps`：有限数值、`> 0`（`0`/负数/NaN/Inf 一律抛错）。
+    """
+    if isinstance(base_weight, bool) or not isinstance(base_weight, (int, float)):
+        raise TypeError(f"base_weight must be a number, got {type(base_weight).__name__}")
+    weight = float(base_weight)
+    if not math.isfinite(weight):
+        raise ValueError(f"base_weight must be finite, got {base_weight!r}")
+    if weight < 0.0:
+        raise ValueError(f"base_weight must be >= 0, got {base_weight!r}")
+    if isinstance(age_steps, bool) or not isinstance(age_steps, int):
+        raise TypeError(f"age_steps must be int (not bool), got {type(age_steps).__name__}")
+    if age_steps < 0:
+        raise ValueError(f"age_steps must be >= 0, got {age_steps}")
+    if isinstance(half_life_steps, bool) or not isinstance(half_life_steps, (int, float)):
+        raise TypeError(
+            f"half_life_steps must be a number, got {type(half_life_steps).__name__}"
+        )
+    half_life = float(half_life_steps)
+    if not math.isfinite(half_life):
+        raise ValueError(f"half_life_steps must be finite, got {half_life_steps!r}")
+    if half_life <= 0.0:
+        raise ValueError(f"half_life_steps must be > 0, got {half_life_steps!r}")
+    if weight == 0.0:
+        return 0.0
+    return weight * (0.5 ** (age_steps / half_life))
+
+
+def stale_after(age_steps: int, *, ttl_steps: int) -> bool:
+    """缓存条目是否已过期（`age_steps >= ttl_steps`）。
+
+    纯函数、边界明确：`age_steps == ttl_steps` 即过期（含端点，避免"差一步"的模糊地带）；
+    `ttl_steps=0` 表示一律过期（调用方据此彻底关掉缓存复用）。
+
+    **缓存衰减不承担记忆语义、不改变任何判定**：这里只标"缓存新旧"，不表达"记忆该不该忘"。
+
+    参数校验：`age_steps` / `ttl_steps` 均为非负 `int`（bool 拒绝），负数抛 `ValueError`。
+    """
+    if isinstance(age_steps, bool) or not isinstance(age_steps, int):
+        raise TypeError(f"age_steps must be int (not bool), got {type(age_steps).__name__}")
+    if age_steps < 0:
+        raise ValueError(f"age_steps must be >= 0, got {age_steps}")
+    if isinstance(ttl_steps, bool) or not isinstance(ttl_steps, int):
+        raise TypeError(f"ttl_steps must be int (not bool), got {type(ttl_steps).__name__}")
+    if ttl_steps < 0:
+        raise ValueError(f"ttl_steps must be >= 0, got {ttl_steps}")
+    return age_steps >= ttl_steps

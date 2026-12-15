@@ -13,7 +13,10 @@
      （hard → rejected cause `citation_set`；soft → 至少 degraded）；
   5. 场景谓词 `scenario`——`policy.scenario` 且 `context` 非 None 时跑**五个**谓词
      （hard → rejected cause `scenario`；soft → 至少 degraded；v1.1 新增
-     `scenario_evidence_incomplete`：残缺 assistant 回答不得作证据）。
+     `scenario_evidence_incomplete`：残缺 assistant 回答不得作证据）；
+  6. 锚定窗口 cap（internal-task，**仅注入 `anchor_state` 时**）——对被引记录取最严 cap，
+     `verified` 降 `degraded` + `coverage.full_checks_ran=False`，**只降不升**、不改任何谓词判定、
+     不新增 `rejected_cause`（契约 `docs/UNANCHORED-WINDOW.md` §4）。
 
 3/4/5 都只在 `coverage_full=True` 时执行：`coverage_full=False` 的语义是"只跑无条件全量项"，
 保持 v4 之前一样跳过全部后置检查。**默认策略（`SkeletonPolicy()`，无 context）行为逐字节
@@ -33,6 +36,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional
 
+from .audit import (
+    SamplingConfig,
+    SamplingDecision,
+    risk_bucket,
+    sampling_decision,
+)
 from .cite_set import check_citation_set
 from .ledger import AnchorLedger, AnchorRecord, RecordVerificationError
 from .obligations import PredicateResult, apply_obligations, quantifier_generalization
@@ -53,6 +62,9 @@ from .skeleton import (
     skeleton_check,
 )
 from .zh import has_cjk, zh_negated
+# internal-task：未锚定窗口（SPEC §2.3 U2）。本模块只消费它的 cap（纯数据 + 纯函数），
+# 自己不做任何时间/对账判断；`anchor_state=None`（默认）时整段不执行。
+from .unanchored import AnchorCap, AnchorWindowState, cap_for_seqs
 
 # v4.2：断言级否定极性的适用范围。自由转述（assistant 用自己的话总结）不该被
 # 「claim 与引用片段否定极性必须一致」这条硬规则判死；只有摘录型/近似摘录的 claim
@@ -68,7 +80,8 @@ REJECT_CAUSES = (
     "preserve_speaker",
     "skeleton",
     "budget_exhausted",
-    "untrusted_writer",
+    "untrusted_writer",  # A2 预留（SPEC §3.3 前置条件 / D-PB-1 后置）：单租户写入路径
+    #   不产生该 cause（无 producer）；保留枚举是为 A2 触发时契约稳定，见 docs/SPEC-DECISIONS §17-9。
     "search_empty",
     # v4 能力层（契约 §6）：引用集 hard 失败 / 场景谓词 hard 失败
     "citation_set",
@@ -189,6 +202,16 @@ EVIDENCE_DEGRADE_REASON_OF: dict[str, str] = {
 }
 # 解析失败时 `failed` 里的谓词名（不是场景谓词；报告层据此区分"证据取不到"与"证据不成立"）
 EVIDENCE_RESOLUTION_PREDICATE = "evidence_resolution"
+
+# --------------------------------------------------------------------------- #
+# internal-task：未锚定窗口 cap（SPEC §2.3 U2）
+# --------------------------------------------------------------------------- #
+# `failed` 里的谓词名（与 `evidence_resolution` 同款"非谓词原因"先例：只做可见性，
+# 不参与任何硬判定）。**不**登记进 `DEGRADE_REASON_OF` / `DEGRADE_REASON_PREDICATE_ORDER` /
+# `DEGRADE_REASON_LABELS`——那三张表是冻结契约（`tests/test_degrade_reasons.py` 逐项锁定），
+# 锚定原因（`unanchored_window` / `anchor_failed` / `quarantined`）由 `AnchorCap` 直接给出，
+# 主原因恒取锚定原因（"取最严"），既有软原因随后去重保序。
+ANCHOR_STATUS_PREDICATE = "anchor_status"
 
 assert set(EVIDENCE_DEGRADE_REASON_OF) == set(EVIDENCE_UNAVAILABLE_REASONS), (
     "EVIDENCE_DEGRADE_REASON_OF must be total over EVIDENCE_UNAVAILABLE_REASONS"
@@ -332,6 +355,11 @@ class _ResolvedLedgerView:
     def records(self) -> tuple[AnchorRecord, ...]:
         return tuple(self._ledger.records) + tuple(self._resolved.values())
 
+    @property
+    def tip_hash(self):
+        """链尖仍是底层账本的链尖：resolver 解析出的冷归档记录**不入链**。"""
+        return getattr(self._ledger, "tip_hash", None)
+
     def get(self, anchor_id: str) -> AnchorRecord:
         rec = self._resolved.get(anchor_id)
         if rec is not None:
@@ -419,14 +447,15 @@ def _resolve_missing_evidence(
 
 
 def _evidence_degraded_result(
-    reason: str, detail: str, *, started_ns: int, anchor_id: Optional[str], coverage_full: bool
+    reason: str, detail: str, *, started_ns: int, anchor_id: Optional[str],
+    coverage_full: bool, decision: Optional[SamplingDecision] = None,
 ) -> EnforcementResult:
     """证据不可解析时的可见降级（Plan Z C3/C4）：不 hard、不静默 pass。"""
     degrade = EVIDENCE_DEGRADE_REASON_OF[reason]
     return EnforcementResult(
         verdict="degraded",
         # 证据取不到 → 后续全量检查一次都没跑，coverage 如实标 False（不是"跑过且通过"）
-        coverage=_coverage(False),
+        coverage=_coverage(False, decision=decision, bucket="soft-degraded"),
         failed=[
             PredicateResult(
                 EVIDENCE_RESOLUTION_PREDICATE,
@@ -439,6 +468,79 @@ def _evidence_degraded_result(
         anchor_id=anchor_id,
         degrade_reason=degrade,
         degrade_reasons=(degrade,),
+    )
+
+
+def _anchor_seq_for(record, anchor_seq_of: Optional[Callable]) -> int:
+    """取一条被引记录的账本序号（**不猜**：取不到就报错，不静默跳过）。
+
+    `anchor_seq_of=None`（默认）→ 读 `record.seq`；给出时用注入的纯 callable。
+    序号必须是非负 `int`（`bool` 不算）——猜错 seq 就是把 cap 施加到错误的记录上，
+    会让"未锚定"的记录被当"已锚定"，正好把 §2.3 的护栏反过来用。
+    """
+    seq = getattr(record, "seq", None) if anchor_seq_of is None else anchor_seq_of(record)
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise ValueError(
+            "anchor_seq_of must yield a non-negative int seq for record "
+            f"{getattr(record, 'id', '?')!r}, got {seq!r}"
+        )
+    return seq
+
+
+def _anchor_seqs_of_claim(
+    source, claim, anchor_seq_of: Optional[Callable]
+) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """被引记录（主引用 → supporting，去重保序）的 `(seqs, anchor_ids)`。
+
+    账本里取不到的锚点（将由第 0/1 级报 `search_empty` / `invalid_anchor`）不参与 cap：
+    不在这里重复报错，也不凭空给一个 seq。
+    """
+    seqs: list[int] = []
+    ids: list[str] = []
+    for anchor_id in _claim_anchor_ids(claim):
+        record = source.try_get(anchor_id)
+        if record is None:
+            continue
+        ids.append(anchor_id)
+        seqs.append(_anchor_seq_for(record, anchor_seq_of))
+    return tuple(seqs), tuple(ids)
+
+
+def _apply_anchor_cap(
+    result: EnforcementResult,
+    cap: Optional[AnchorCap],
+    *,
+    full_checks: bool,
+    cov,
+    detail: str,
+) -> EnforcementResult:
+    """把锚定 cap 施加到最终判定上（**只降不升**；`cap=None` / 允许 verified 时原样返回）。
+
+    施加内容（契约 `docs/UNANCHORED-WINDOW.md` §4）：
+
+      1. `verified` → `degraded`（`unanchored` / `anchor_failed` / `quarantined` 一律不得事实）；
+      2. `coverage.full_checks_ran` → `False`（经 `cov()` 重算，`stratified_bucket` 随之自洽）；
+      3. `degrade_reason` 取锚定原因（最严、首位），`degrade_reasons` 去重保序；
+      4. `failed` 追加一条 `anchor_status` soft 结果（可见性，不参与硬判定）。
+
+    `rejected` 不被改写：它已经低于任何 cap（改它会把"未锚定"误判成"伪造"）。
+    """
+    if cap is None or cap.allow_verified or result.verdict == "rejected":
+        return result
+    reasons = (cap.degrade_reason,) + tuple(
+        reason for reason in result.degrade_reasons if reason != cap.degrade_reason
+    )
+    return EnforcementResult(
+        verdict="degraded",
+        coverage=cov(bool(full_checks) and bool(cap.full_checks_ran), "degraded"),
+        rejected_cause=result.rejected_cause,
+        failed=list(result.failed) + [
+            PredicateResult(ANCHOR_STATUS_PREDICATE, False, "soft", detail)
+        ],
+        elapsed_us=result.elapsed_us,
+        anchor_id=result.anchor_id,
+        degrade_reason=reasons[0],
+        degrade_reasons=reasons,
     )
 
 
@@ -456,6 +558,9 @@ def enforce(
     resolver: Optional[Callable[[str], AnchorRecord]] = None,
     claim_mode: Optional[str] = None,
     cache=None,
+    sampling: Optional[SamplingConfig] = None,
+    anchor_state: Optional[AnchorWindowState] = None,
+    anchor_seq_of: Optional[Callable] = None,
 ) -> EnforcementResult:
     """确定性执法。**执行路径不调用任何模型**（公理 B）。
 
@@ -482,6 +587,23 @@ def enforce(
     `cache`（internal-task，可选）：`EngineCache` 实例。本函数**不持有跨请求状态**：IDF/实体
     派生缓存全部来自注入的这个对象；`None`（默认）→ 进程级兼容默认缓存（结果与历史逐字节
     一致）。缓存只做 memoization，清空/重建不改任何判定（`tests/test_stateless.py`）。
+
+    `sampling`（internal-task，可选）：`audit.SamplingConfig`。给出时把**审计对照组抽样决策**
+    写进 `coverage`（`sampling_rate/decision_seed/stratified_bucket/sampled/unmeasured(_reason)`）；
+    `None`（默认）→ `sampling_rate=0.0 + unmeasured=True + reason="sampling_disabled"`
+    （不再写假的 `1.0`）。**纯元数据**：不改 verdict/cause/failed/degrade，也不改任何谓词执行
+    （`full_checks_ran` 仍独立表示贵检查是否跑完）；决策只由 `(tenant, ledger tip, config,
+    stable_key)` 的 sha256 派生，无时钟/无随机源。契约见 `docs/AUDIT-SAMPLING-DESIGN.md` §4.4。
+
+    `anchor_state` / `anchor_seq_of`（internal-task，未锚定窗口，SPEC §2.3）：`anchor_state=None`
+    （默认）时**整段不执行**，判定与加该参数之前逐字节一致。给出 `AnchorWindowState` 时，对被引
+    记录（主引用 + `supporting`，去重保序）取最严 `AnchorCap`：`unanchored` / `anchor_failed` /
+    `quarantined` 的记录一律**不得 verified** → verdict 降 `degraded`、
+    `coverage.full_checks_ran=False`、`degrade_reason` 取 `unanchored_window` / `anchor_failed` /
+    `quarantined`，并在 `failed` 追加 `anchor_status`。**只降不升、不改谓词判定、不新增
+    `rejected_cause`、不改三张降级原因表**；本函数不读时钟、不做对账（状态由调用方持有）。
+    `anchor_seq_of`：`None`（默认）读 `record.seq`；给出时必须是返回非负 `int` 的纯 callable
+    （取不到 seq → `ValueError`，**不猜**）。契约见 `docs/UNANCHORED-WINDOW.md` §4。
     """
     started = time.perf_counter_ns()
     cit = claim.citation
@@ -489,6 +611,28 @@ def enforce(
     pol = policy or SkeletonPolicy()
     # Plan Z 两态：context.claim_mode（非 unspecified）> claim_mode 参数 > unspecified（无推断）
     mode = _effective_claim_mode(context, claim_mode)
+
+    # internal-task：审计对照组抽样决策（纯元数据，不参与任何判定）。
+    # 只读账本链尖属性（O(1)，无 I/O）；未启用采样时连 tip 都不取，默认路径零额外开销。
+    if sampling is not None and not isinstance(sampling, SamplingConfig):
+        raise TypeError("sampling must be audit.SamplingConfig or None")
+    audit_decision = sampling_decision(
+        config=sampling,
+        ledger_tip=_ledger_tip(ledger) if sampling is not None else None,
+        # 稳定键 = 记录 id + 引用位置 + 引用文本；只在 sha256 输入里出现，不落 coverage
+        stable_key=f"{cit.anchor_id}|{cit.offset}|{cit.quote}",
+        policy_version=POLICY_VERSION,
+    )
+
+    def cov(full: bool, verdict: str) -> dict:
+        """coverage 构造点：judged verdict → 风险桶标签（只标注，不改抽样哈希）。"""
+        return _coverage(full, decision=audit_decision, bucket=risk_bucket(verdict))
+
+    # internal-task：未锚定窗口的入参校验（`None` = 未启用；后面的整段 cap 逻辑都不执行）
+    if anchor_state is not None and not isinstance(anchor_state, AnchorWindowState):
+        raise TypeError("anchor_state must be unanchored.AnchorWindowState or None")
+    if anchor_seq_of is not None and not callable(anchor_seq_of):
+        raise TypeError("anchor_seq_of must be callable(record) -> int seq, or None")
 
     # 第 0 级（Plan Z C4，仅在注入 resolver 时启用）：解析本地账本缺失锚点。
     # resolver=None 时整段不执行 → 默认路径零行为变化。
@@ -499,7 +643,7 @@ def enforce(
             # 本地记录存在但验签失败：保持既有 hard 拒绝（篡改是攻击，不因有 resolver 而降级）
             return EnforcementResult(
                 verdict="rejected",
-                coverage=_coverage(coverage_full),
+                coverage=cov(coverage_full, "rejected"),
                 rejected_cause="invalid_anchor",
                 failed=[PredicateResult("anchor", False, "hard", hard_failure.reason)],
                 elapsed_us=_elapsed(started),
@@ -509,6 +653,7 @@ def enforce(
             return _evidence_degraded_result(
                 degrade[0], degrade[1], started_ns=started,
                 anchor_id=cit.anchor_id, coverage_full=coverage_full,
+                decision=audit_decision,
             )
         source = view
 
@@ -518,12 +663,29 @@ def enforce(
     except RecordVerificationError as exc:
         return EnforcementResult(
             verdict="rejected",
-            coverage=_coverage(coverage_full),
+            coverage=cov(coverage_full, "rejected"),
             rejected_cause="invalid_anchor" if "not found" not in exc.reason else "search_empty",
             failed=[PredicateResult("anchor", False, "hard", exc.reason)],
             elapsed_us=_elapsed(started),
             anchor_id=cit.anchor_id,
         )
+
+    # 第六级（internal-task）：锚定窗口 cap。只在注入 `anchor_state` 时计算（纯查表，无 I/O、无时钟）。
+    # 位置放在"主引用已验签成功"之后：被引记录的 seq 必须先可信，才谈得上查它的锚定状态。
+    anchor_cap: Optional[AnchorCap] = None
+    anchor_detail = ""
+    if anchor_state is not None:
+        seqs, anchor_ids = _anchor_seqs_of_claim(source, claim, anchor_seq_of)
+        anchor_cap = cap_for_seqs(anchor_state, seqs)
+        anchor_detail = (
+            f"cited anchors {list(anchor_ids)} -> status={anchor_cap.status} "
+            f"(cap={anchor_cap.verdict_cap}, permanent={anchor_cap.permanent})"
+        )
+
+    def capped(result: EnforcementResult, *, full: bool) -> EnforcementResult:
+        """施加锚定 cap（`anchor_state=None` 时 `cap is None` → 原样返回 = 零变化）。"""
+        return _apply_anchor_cap(result, anchor_cap, full_checks=full, cov=cov,
+                                 detail=anchor_detail)
 
     # 第二级：verbatim + Tier 0 谓词——无条件全量
     results = apply_obligations(
@@ -584,7 +746,7 @@ def enforce(
     if hard:
         return EnforcementResult(
             verdict="rejected",
-            coverage=_coverage(coverage_full),
+            coverage=cov(coverage_full, "rejected"),
             rejected_cause=hard[0].name,
             failed=results,
             elapsed_us=_elapsed(started),
@@ -592,13 +754,14 @@ def enforce(
         )
 
     if not coverage_full:
-        return EnforcementResult(
+        # §2.3-1/4：未锚定窗口内的记录即使"无条件全量项"全过，也不得 verified（cap 会降为 degraded）
+        return capped(EnforcementResult(
             verdict="verified",
-            coverage=_coverage(False),
+            coverage=cov(False, "verified"),
             failed=results,
             elapsed_us=_elapsed(started),
             anchor_id=rec.id,
-        )
+        ), full=False)
 
     # 第三级（Tier 1）：骨架——只在有断言文本且覆盖完整时执行（贵检查，可被采样跳过）
     if claim.text and pol.enabled:
@@ -609,7 +772,7 @@ def enforce(
             except RecordVerificationError as exc:
                 return EnforcementResult(
                     verdict="rejected",
-                    coverage=_coverage(True),
+                    coverage=cov(True, "rejected"),
                     rejected_cause="invalid_anchor",
                     failed=results + [PredicateResult("anchor", False, "hard", exc.reason)],
                     elapsed_us=_elapsed(started),
@@ -629,7 +792,7 @@ def enforce(
             if pol.failure_mode == "rejected":
                 return EnforcementResult(
                     verdict="rejected",
-                    coverage=_coverage(True),
+                    coverage=cov(True, "rejected"),
                     rejected_cause="skeleton",
                     failed=results,
                     elapsed_us=_elapsed(started),
@@ -645,7 +808,7 @@ def enforce(
         if any(p.severity == "hard" and not p.passed for p in cite_results):
             return EnforcementResult(
                 verdict="rejected",
-                coverage=_coverage(True),
+                coverage=cov(True, "rejected"),
                 rejected_cause="citation_set",
                 failed=results,
                 elapsed_us=_elapsed(started),
@@ -659,7 +822,7 @@ def enforce(
         if any(p.severity == "hard" and not p.passed for p in scen_results):
             return EnforcementResult(
                 verdict="rejected",
-                coverage=_coverage(True),
+                coverage=cov(True, "rejected"),
                 rejected_cause="scenario",
                 failed=results,
                 elapsed_us=_elapsed(started),
@@ -671,25 +834,51 @@ def enforce(
     # verified（无软失败）时保持默认 None / ()：字段只在 degraded 上有意义。
     # Plan Z 两态：mode 只改 (谓词, mode) 的措辞映射，不改判定（`_degrade_reasons` 内映射）。
     reasons = _degrade_reasons(results, mode) if soft_all else ()
-    return EnforcementResult(
-        verdict="degraded" if soft_all else "verified",
-        coverage=_coverage(True),
+    verdict = "degraded" if soft_all else "verified"
+    # 第六级（internal-task）：锚定 cap 在本函数的**最终判定**上施加（只降不升）。
+    return capped(EnforcementResult(
+        verdict=verdict,
+        coverage=cov(True, verdict),
         failed=results,
         elapsed_us=_elapsed(started),
         anchor_id=rec.id,
         degrade_reason=reasons[0] if reasons else None,
         degrade_reasons=reasons,
-    )
+    ), full=coverage_full)
 
 
-def _coverage(full: bool) -> dict:
-    return {
-        "policy_version": POLICY_VERSION,
-        "full_checks_ran": full,
-        "sampling_rate": 1.0 if full else 0.0,
-        "decision_seed": None,
-        "stratified_bucket": None,
-    }
+def _ledger_tip(ledger) -> Optional[str]:
+    """账本链尖哈希（纯属性读取；无 I/O、无时钟）。
+
+    只认显式 `tip_hash` 属性（`AnchorLedger` / `_ResolvedLedgerView` 提供）；
+    没有该属性 → `None` → 抽样决策落 `unmeasured(no_ledger_tip)`，
+    **不去猜**（不遍历记录、不读文件、不伪造 seed）。
+    """
+    tip = getattr(ledger, "tip_hash", None)
+    return tip if isinstance(tip, str) and tip else None
+
+
+def _coverage(
+    full: bool,
+    *,
+    decision: Optional[SamplingDecision] = None,
+    bucket: Optional[str] = None,
+) -> dict:
+    """coverage = SPEC §3.3 五字段 + internal-task 审计扩展三键（additive）。
+
+    `full_checks_ran` 仍只表示"本次执法是否跑完贵检查"；`sampling_rate / decision_seed /
+    stratified_bucket / sampled / unmeasured(_reason)` 只描述**审计对照组抽样状态**
+    （不是"跑了多少比例的检查"），且**不得反向影响 verdict**（`tests/test_coverage_sampling.py`）。
+    """
+    if decision is None:
+        decision = sampling_decision(
+            config=None, ledger_tip=None, stable_key="", policy_version=POLICY_VERSION
+        )
+    if bucket is not None:
+        decision = decision.with_bucket(bucket)
+    out = {"policy_version": POLICY_VERSION, "full_checks_ran": full}
+    out.update(decision.coverage_fields())
+    return out
 
 
 def _elapsed(started_ns: int) -> float:
