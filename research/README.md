@@ -2,6 +2,8 @@
 
 [中文研究导航](README.zh-CN.md) · [Home](../README.md) · [Evaluation protocol](../docs/EVAL-PROTOCOL.md) · [Historical report](../docs/EVAL-REPORT-2026-12-11.md)
 
+[LoCoMo and LongMemEval-S end-to-end evaluation (December 25, 2026)](../docs/BENCHMARK-E2E-20261225.md) — full coverage, category scores, and scoring limitations (report in Chinese).
+
 We want to recover the original evidence and use it in the right context. The links below lead to detailed research notes in Chinese. This guide summarizes the comparisons behind the product decisions.
 
 | Question | What changed the decision | Product choice |

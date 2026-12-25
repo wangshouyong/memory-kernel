@@ -2,6 +2,8 @@
 
 [English guide](README.md) · [项目首页](../README.zh-CN.md) · [评测协议](../docs/EVAL-PROTOCOL.md) · [历史结果](../docs/EVAL-REPORT-2026-12-11.md)
 
+[12 月 25 日 LoCoMo 与 LongMemEval-S 端到端全量评测](../docs/BENCHMARK-E2E-20261225.md) · 含分类结果与评分边界。
+
 长期记忆有两个目标。需要时能找回原始证据，用它回答时能说清是谁、在什么时间、针对什么事情说的。下面按影响产品选择的实验组织。每个专题都列出对照、失败条件和重新考虑这项选择需要的证据。
 
 | 产品问题 | 最影响判断的观察 | 当前取舍 |
