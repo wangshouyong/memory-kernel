@@ -2,6 +2,8 @@
 
 [中文](README.zh-CN.md) · [Self-hosting](docs/SELF-HOST.md) · [Evaluation](docs/EVAL-REPORT-2026-12-11.md)
 
+[Dec 25: End-to-End Full Evaluation of LoCoMo and LongMemEval-S with Category Results and Scoring Boundaries](docs/BENCHMARK-E2E-20261225.md)
+
 Keep the original words behind an agent's answer. Write signed records, search across conversations, recover additional candidates and check a quote against its source. The local example runs without a model or external API.
 
 > **Workbench and issue scope**　The workbench mentioned in our evaluations is a small application built to integrate and test Memory Kernel. It is separate from this repository. The bundled API demo lets you try the memory endpoints. Please keep workbench UI, usability and general app requests out of this issue tracker. For missing records, retrieval errors or incorrect citations, please [report a reproducible case](CONTRIBUTING.md) using the public API, SDK or examples.
